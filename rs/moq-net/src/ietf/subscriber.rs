@@ -1793,8 +1793,12 @@ where
 			priority,
 			largest,
 		} = accepted;
+		// The copy keeps the timescale the publisher declared, so it matches a copy of the
+		// same broadcast that arrives over another route (a local publisher taking over):
+		// resuming across routes refuses one whose metadata differs. A track that declared
+		// none, whose frames are stamped on arrival, keeps the microsecond grid.
 		let info = track::Info::default()
-			.with_timescale(Timescale::MICRO)
+			.with_timescale(timescale.unwrap_or(Timescale::MICRO))
 			.with_max_age(self.origin.default_max_age())
 			.with_priority(super::priority::from_wire(priority.unwrap_or(128)));
 		// Declared before the track is released to readers, so a warm cache waiting on
@@ -3180,7 +3184,7 @@ where
 		// Only a track nothing has subscribed to yet takes this info, as SUBSCRIBE_OK would
 		// have set it.
 		let info = track::Info::default()
-			.with_timescale(Timescale::MICRO)
+			.with_timescale(timescale.unwrap_or(Timescale::MICRO))
 			.with_max_age(self.origin.default_max_age());
 		let mut producer = match request.accept(info) {
 			Ok(producer) => producer,
