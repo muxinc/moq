@@ -828,10 +828,26 @@ impl Connection {
 		let mut addrs = addrs;
 		// An old session kept alive after a GOAWAY so its in-flight groups finish.
 		let mut draining: Option<Draining> = None;
+		// The first dial uses the socket this client's clones share; every redial binds its own.
+		#[cfg(feature = "noq")]
+		let mut redial = false;
 
 		loop {
 			if !timeout.is_zero() && retry_start.elapsed() >= timeout {
 				return Err(timeout_error(timeout, last_error.as_ref()));
+			}
+
+			// A load balancer that pins flows by five-tuple sends a redial from the same
+			// socket straight back to the peer it first picked: a draining one, which still
+			// accepts and drains it at once, or a dead one, which never answers. A fresh port
+			// is a new flow it can steer elsewhere, and a new handshake gains nothing from the
+			// old socket. A draining predecessor keeps the socket it runs on.
+			#[cfg(feature = "noq")]
+			if std::mem::replace(&mut redial, true)
+				&& addrs.as_slice().iter().any(|addr| quic_scheme(addr.url()))
+				&& let Err(err) = client.fresh_port()
+			{
+				tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
 			}
 
 			let budget = retry_budget(client.reconnect, retry_start, timeout);
@@ -905,18 +921,6 @@ impl Connection {
 						// After the predecessor is published, so a close woken by this
 						// status finds it and honors its handover deadline.
 						shared.migrating();
-
-						// A load balancer that pins flows by five-tuple sends a redial from the
-						// same socket straight back to the draining peer, which still accepts and
-						// drains it at once. A fresh port is a new flow it can steer elsewhere,
-						// and a new handshake gains nothing from the old socket. The predecessor
-						// keeps the socket it runs on; only the replacement dials from the new one.
-						#[cfg(feature = "noq")]
-						if addrs.as_slice().iter().any(|addr| quic_scheme(addr.url()))
-							&& let Err(err) = client.fresh_port()
-						{
-							tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
-						}
 
 						if healthy {
 							delay = initial;
