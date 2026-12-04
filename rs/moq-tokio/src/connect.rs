@@ -491,7 +491,7 @@ pub struct Config {
 
 	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
 	///
-	/// With port 0, a reconnecting connection redials from a fresh port after a GOAWAY.
+	/// With port 0, a reconnecting connection makes every redial from a fresh port.
 	/// Established sessions keep their sockets; a nonzero port never changes.
 	///
 	/// Kept optional because the compatibility fold must distinguish an explicit

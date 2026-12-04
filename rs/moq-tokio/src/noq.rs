@@ -323,6 +323,10 @@ impl Dialer {
 
 struct Dialers {
 	closed: bool,
+	/// Whether a new connection's first dial must leave the socket the clones share: set
+	/// once any loop redialed or failed, since a balancer that pins flows may hold that
+	/// socket's flow to a server that drained or died.
+	retired: bool,
 	all: Vec<Arc<Dialer>>,
 }
 
@@ -340,6 +344,7 @@ impl NoqClient {
 		Ok(Self {
 			dialers: Arc::new(Mutex::new(Dialers {
 				closed: false,
+				retired: false,
 				all: vec![dialer.clone()],
 			})),
 			dialer,
@@ -357,11 +362,15 @@ impl NoqClient {
 	///
 	/// Sessions already dialed keep the socket they run on, so a drained session serves on
 	/// undisturbed while its replacement dials from the new one.
+	///
+	/// Also retires the shared socket, so every later connection's first dial takes a
+	/// fresh port too (see [`Self::shared_retired`]).
 	pub fn fresh_port(&mut self) -> Result<()> {
 		if self.bind.port() != 0 {
 			return Ok(());
 		}
 		let mut dialers = self.dialers.lock().unwrap();
+		dialers.retired = true;
 		if dialers.closed {
 			return Ok(());
 		}
@@ -380,6 +389,22 @@ impl NoqClient {
 			.retain(|dialer| Arc::strong_count(dialer) > 1 || dialer.quic.open_connections() > 0);
 		dialers.all.push(dialer);
 		Ok(())
+	}
+
+	/// Stop dialing new connections from the socket the clones share, for every clone.
+	pub fn retire_shared(&self) {
+		self.dialers.lock().unwrap().retired = true;
+	}
+
+	/// Whether a new connection's first dial must take a fresh port, because a loop of
+	/// some clone has redialed or failed since this client was built.
+	///
+	/// A loop that gives up leaves the application nothing to do but connect again, and
+	/// the socket the clones share is the one whose flow a balancer may still pin to the
+	/// server that died. The fresh port the dying loop used last may be pinned there too,
+	/// so each new connection binds its own rather than inheriting either.
+	pub fn shared_retired(&self) -> bool {
+		self.dialers.lock().unwrap().retired
 	}
 
 	/// Close every connection, including those on endpoints a fresh port replaced, then

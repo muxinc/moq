@@ -23,11 +23,35 @@ const CONNECT_ATTEMPT: Duration = Duration::from_secs(5);
 ///
 /// A black-holed address answers nothing rather than refusing, so without a
 /// bound the QUIC idle timeout would decide how long the remaining candidates
-/// wait. Only an attempt with a later candidate to fall back on is worth
-/// bounding: cutting the last one short just turns a slow connect into a failed
-/// one, on every reconnect cycle.
-fn attempt_timeout(index: usize, total: usize) -> Option<Duration> {
-	(index + 1 < total).then_some(CONNECT_ATTEMPT)
+/// wait. An attempt with a later candidate to fall back on gets
+/// [`CONNECT_ATTEMPT`]. A reconnecting loop also caps every attempt, the last
+/// included, at [`Backoff::attempt`]: cutting it short only means the loop dials
+/// again from a fresh port, which is how it gets past a balancer still sending
+/// new flows to a dead server. A one-shot dial leaves its last attempt alone,
+/// since cutting it short just turns a slow connect into a failed one.
+fn attempt_timeout(index: usize, total: usize, attempt: Option<Duration>) -> Option<Duration> {
+	let fallback = (index + 1 < total).then_some(CONNECT_ATTEMPT);
+	match (fallback, attempt) {
+		(Some(fallback), Some(attempt)) => Some(fallback.min(attempt)),
+		(Some(only), None) | (None, Some(only)) => Some(only),
+		(None, None) => None,
+	}
+}
+
+/// The per-dial cap [`Backoff::attempt`] puts on a loop, or `None` for none.
+///
+/// Only when reconnecting, and zero means no cap, as it does for the retry window.
+fn attempt_limit(reconnect: bool, attempt: Duration) -> Option<Duration> {
+	(reconnect && !attempt.is_zero()).then_some(attempt)
+}
+
+/// What bounds one walk of the address list.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+	/// The retry window as a deadline (see [`retry_budget`]).
+	budget: Option<tokio::time::Instant>,
+	/// The cap on each dial (see [`attempt_limit`]).
+	attempt: Option<Duration>,
 }
 
 /// The retry window as a deadline for the address walk, or `None` to leave each
@@ -47,27 +71,28 @@ fn retry_budget(reconnect: bool, retry_start: tokio::time::Instant, timeout: Dur
 /// to let it run.
 ///
 /// Two bounds, whichever comes first. [`attempt_timeout`] keeps one slow
-/// candidate from eating the others' turn, and `budget` is the retry window from
-/// [`Backoff::timeout`], which the walk has to respect too: bounding only the
-/// non-final attempts left the last one to run to the client's connect timeout,
-/// so a handful of black-holed addresses could blow through a give-up budget
-/// several times over before reporting anything.
+/// candidate from eating the others' turn, or one dead server from eating the
+/// loop's, and the budget is the retry window from [`Backoff::timeout`], which
+/// the walk has to respect too: bounding only the non-final attempts left the
+/// last one to run to the client's connect timeout, so a handful of black-holed
+/// addresses could blow through a give-up budget several times over before
+/// reporting anything.
 fn attempt_deadline(
 	index: usize,
 	total: usize,
 	now: tokio::time::Instant,
-	budget: Option<tokio::time::Instant>,
+	limits: Limits,
 ) -> Option<tokio::time::Instant> {
 	// An equal share of what's left, not all of it. Handing each candidate the
 	// whole remaining window lets the first couple spend it between them and
 	// strand a reachable address further down the list, which is the opposite of
 	// what walking the list is for. Recomputed per attempt, so one that fails fast
 	// leaves more for the rest.
-	let share = budget.map(|budget| {
+	let share = limits.budget.map(|budget| {
 		let remaining = total - index;
 		now + budget.saturating_duration_since(now) / remaining as u32
 	});
-	let bound = attempt_timeout(index, total).map(|limit| now + limit);
+	let bound = attempt_timeout(index, total, limits.attempt).map(|limit| now + limit);
 
 	match (bound, share) {
 		(Some(bound), Some(share)) => Some(bound.min(share)),
@@ -151,6 +176,30 @@ pub struct Backoff {
 	)]
 	#[serde(default, rename = "__cli_timeout", skip_serializing_if = "Option::is_none")]
 	timeout_arg: Option<CliDuration>,
+
+	/// Maximum time a reconnecting loop's dial may take before the loop gives it up and
+	/// dials again from a fresh UDP port. Defaults to 2.5s.
+	///
+	/// Short enough that a dial to a dead server behind a load balancer still listing it
+	/// leaves room in the [`timeout`](Self::timeout) for several more, each a new flow the
+	/// balancer can send elsewhere. Each failed dial grows it by the
+	/// [`multiplier`](Self::multiplier), up to [`max`](Self::max), so a server slower to
+	/// answer than the cap is still reached. Set to 0 to let each dial run to the end of
+	/// the retry window. A one-shot connection ignores it.
+	#[usage(skip)]
+	#[serde(with = "crate::cli::duration::serde_duration")]
+	pub attempt: Duration,
+
+	#[usage(
+		name = "backoff-attempt",
+		long,
+		env = "MOQ_BACKOFF_ATTEMPT",
+		default_value_t = CliDuration::fallback(DEFAULT_ATTEMPT),
+		default = "2.5s",
+		setting = "connect.backoff.attempt"
+	)]
+	#[serde(default, rename = "__cli_attempt", skip_serializing_if = "Option::is_none")]
+	attempt_arg: Option<CliDuration>,
 }
 
 impl Default for Backoff {
@@ -163,6 +212,8 @@ impl Default for Backoff {
 			max_arg: None,
 			timeout: DEFAULT_TIMEOUT,
 			timeout_arg: None,
+			attempt: DEFAULT_ATTEMPT,
+			attempt_arg: None,
 		}
 	}
 }
@@ -417,6 +468,7 @@ const DEFAULT_INITIAL: Duration = Duration::from_secs(1);
 const DEFAULT_MULTIPLIER: u32 = 2;
 const DEFAULT_MAX: Duration = Duration::from_secs(5);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_ATTEMPT: Duration = Duration::from_millis(2500);
 
 /// Floor for the retry delay, which also sets the bar for calling a session
 /// healthy. Small enough to stay out of the way of a fast config, large enough
@@ -455,6 +507,14 @@ impl Pacing {
 	/// The delay for the attempt after one that waited `delay`.
 	fn next(&self, delay: Duration) -> Duration {
 		std::cmp::min(delay.saturating_mul(self.multiplier), self.max)
+	}
+
+	/// The per-dial cap after a dial under `attempt` failed: grown like the delay, up to
+	/// `max` (or `attempt` itself, if larger). A satellite link's handshake can take
+	/// longer than the first cap every time, and a cap that never grew would cut it off
+	/// on every retry, forever with an unlimited retry window.
+	fn next_attempt(&self, attempt: Duration) -> Duration {
+		std::cmp::min(attempt.saturating_mul(self.multiplier), self.max.max(attempt))
 	}
 }
 
@@ -722,7 +782,13 @@ impl Connection {
 				recv_bw,
 				closed: task_closed,
 			};
-			if let Err(err) = Self::run(&shared, client, addrs).await {
+			let mut client = client;
+			if let Err(err) = Self::run(&shared, &mut client, addrs).await {
+				// Before the failure is published: an application woken by it connects
+				// again, and that connection must not dial from the socket this one may
+				// have left pinned to a dead server.
+				#[cfg(feature = "noq")]
+				client.retire_shared_port();
 				// In one-shot mode the session ending is the expected lifecycle, and
 				// its close reason arrives here; don't dress it up as a loop failure.
 				match reconnect {
@@ -811,13 +877,18 @@ impl Connection {
 		Ok(session.and(predecessor)?)
 	}
 
-	async fn run(shared: &Shared, client: Client, addrs: Addrs) -> crate::Result<()> {
-		#[cfg(feature = "noq")]
-		let mut client = client;
+	async fn run(shared: &Shared, client: &mut Client, addrs: Addrs) -> crate::Result<()> {
 		let backoff = client.backoff.clone();
 		let goaway = client.goaway.resolve();
 		let pacing = Pacing::new(&backoff);
 		let timeout = CliDuration::resolve(backoff.timeout_arg, backoff.timeout);
+		let first_attempt = attempt_limit(
+			client.reconnect,
+			CliDuration::resolve(backoff.attempt_arg, backoff.attempt),
+		);
+		// Grows after each failed dial, so a server that is alive but slower to answer
+		// than the cap still gets through on a later one.
+		let mut attempt = first_attempt;
 		let initial = pacing.initial;
 		let mut delay = initial;
 		let mut retry_start = tokio::time::Instant::now();
@@ -828,19 +899,40 @@ impl Connection {
 		let mut addrs = addrs;
 		// An old session kept alive after a GOAWAY so its in-flight groups finish.
 		let mut draining: Option<Draining> = None;
+		// The first dial uses the socket this client's clones share, unless an earlier loop
+		// redialed or failed and so retired it; every redial binds its own.
+		#[cfg(feature = "noq")]
+		let mut redial = client.shared_port_retired();
 
 		loop {
 			if !timeout.is_zero() && retry_start.elapsed() >= timeout {
 				return Err(timeout_error(timeout, last_error.as_ref()));
 			}
 
-			let budget = retry_budget(client.reconnect, retry_start, timeout);
+			// A load balancer that pins flows by five-tuple sends a redial from the same
+			// socket straight back to the peer it first picked: a draining one, which still
+			// accepts and drains it at once, or a dead one, which never answers. A fresh port
+			// is a new flow it can steer elsewhere, and a new handshake gains nothing from the
+			// old socket. A draining predecessor keeps the socket it runs on.
+			#[cfg(feature = "noq")]
+			if std::mem::replace(&mut redial, true)
+				&& addrs.as_slice().iter().any(|addr| quic_scheme(addr.url()))
+				&& let Err(err) = client.fresh_port()
+			{
+				tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
+			}
 
-			match Self::dial_any(shared, &client, &addrs, &mut draining, budget).await {
+			let limits = Limits {
+				budget: retry_budget(client.reconnect, retry_start, timeout),
+				attempt,
+			};
+
+			match Self::dial_any(shared, client, &addrs, &mut draining, limits).await {
 				Ok((addr, session)) => {
 					let url = addr.url().clone();
 					tracing::info!(peer = %Endpoint(&url), "connected");
 					shared.connected(&session);
+					attempt = first_attempt;
 
 					let connected = tokio::time::Instant::now();
 					// Wait for the session to end, forwarding its bandwidth estimates into the
@@ -905,18 +997,6 @@ impl Connection {
 						// After the predecessor is published, so a close woken by this
 						// status finds it and honors its handover deadline.
 						shared.migrating();
-
-						// A load balancer that pins flows by five-tuple sends a redial from the
-						// same socket straight back to the draining peer, which still accepts and
-						// drains it at once. A fresh port is a new flow it can steer elsewhere,
-						// and a new handshake gains nothing from the old socket. The predecessor
-						// keeps the socket it runs on; only the replacement dials from the new one.
-						#[cfg(feature = "noq")]
-						if addrs.as_slice().iter().any(|addr| quic_scheme(addr.url()))
-							&& let Err(err) = client.fresh_port()
-						{
-							tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
-						}
 
 						if healthy {
 							delay = initial;
@@ -1010,6 +1090,7 @@ impl Connection {
 						return Err(err);
 					}
 					last_error = Some(err);
+					attempt = attempt.map(|attempt| pacing.next_attempt(attempt));
 				}
 			}
 
@@ -1045,8 +1126,9 @@ impl Connection {
 		client: &Client,
 		addrs: &Addrs,
 		draining: &mut Option<Draining>,
-		budget: Option<tokio::time::Instant>,
+		limits: Limits,
 	) -> crate::Result<(crate::connect::Addr, moq_net::Session)> {
+		let budget = limits.budget;
 		let candidates = addrs.as_slice();
 		let mut last = None;
 
@@ -1068,7 +1150,7 @@ impl Connection {
 				waiter.poll_future(dial.as_mut())
 			});
 
-			let deadline = attempt_deadline(index, candidates.len(), tokio::time::Instant::now(), budget);
+			let deadline = attempt_deadline(index, candidates.len(), tokio::time::Instant::now(), limits);
 			let dialed = match deadline {
 				None => dialed.await,
 				Some(deadline) => match tokio::time::timeout_at(deadline, dialed).await {
@@ -1493,12 +1575,14 @@ mod tests {
 		parsed.backoff.multiplier = 5;
 		parsed.backoff.max = Duration::from_secs(11);
 		parsed.backoff.timeout = Duration::ZERO;
+		parsed.backoff.attempt = Duration::from_secs(4);
 		parsed.update_from(&[]);
 
 		assert_eq!(parsed.backoff.initial, Duration::from_secs(7));
 		assert_eq!(parsed.backoff.multiplier, 5);
 		assert_eq!(parsed.backoff.max, Duration::from_secs(11));
 		assert_eq!(parsed.backoff.timeout, Duration::ZERO, "0 means retry forever");
+		assert_eq!(parsed.backoff.attempt, Duration::from_secs(4));
 
 		// With no flags, the parser defaults resolve to the typed defaults.
 		let parsed = Wrapper::parse_from(&[]).unwrap();
@@ -1510,11 +1594,21 @@ mod tests {
 			CliDuration::resolve(parsed.backoff.timeout_arg, parsed.backoff.timeout),
 			DEFAULT_TIMEOUT
 		);
+		assert_eq!(
+			CliDuration::resolve(parsed.backoff.attempt_arg, parsed.backoff.attempt),
+			DEFAULT_ATTEMPT
+		);
 
 		// And a flag still lands where the merge can see it.
 		let parsed =
 			Wrapper::parse_from(&[std::ffi::OsStr::new("--backoff-initial"), std::ffi::OsStr::new("3s")]).unwrap();
 		assert_eq!(Pacing::new(&parsed.backoff).initial, Duration::from_secs(3));
+		let parsed =
+			Wrapper::parse_from(&[std::ffi::OsStr::new("--backoff-attempt"), std::ffi::OsStr::new("1s")]).unwrap();
+		assert_eq!(
+			CliDuration::resolve(parsed.backoff.attempt_arg, parsed.backoff.attempt),
+			Duration::from_secs(1)
+		);
 	}
 
 	/// GOAWAY typed defaults remain overrideable by a standing TOML layer.
@@ -1997,7 +2091,7 @@ mod tests {
 
 		let (connected, _session) = tokio::time::timeout(
 			WALK_TIMEOUT,
-			Connection::dial_any(&shared, &client, &addrs, &mut draining, None),
+			Connection::dial_any(&shared, &client, &addrs, &mut draining, Limits::default()),
 		)
 		.await
 		.expect("the walk must not hang")
@@ -2019,7 +2113,7 @@ mod tests {
 
 		let result = tokio::time::timeout(
 			WALK_TIMEOUT,
-			Connection::dial_any(&shared, &client, &addrs, &mut draining, None),
+			Connection::dial_any(&shared, &client, &addrs, &mut draining, Limits::default()),
 		)
 		.await
 		.expect("the walk must not hang");
@@ -2047,7 +2141,7 @@ mod tests {
 		let shared = shared();
 		let mut draining = None;
 		// `Session` isn't `Debug`, so unwrap the failure by hand.
-		let Err(err) = Connection::dial_any(&shared, &client, &addrs, &mut draining, None).await else {
+		let Err(err) = Connection::dial_any(&shared, &client, &addrs, &mut draining, Limits::default()).await else {
 			panic!("a refused address must fail");
 		};
 
@@ -2112,30 +2206,38 @@ mod tests {
 	#[test]
 	fn the_retry_window_bounds_the_walk_too() {
 		let now = tokio::time::Instant::now();
+		let budget = |budget| Limits {
+			budget: Some(budget),
+			attempt: None,
+		};
 
 		// No budget: only the fixed per-candidate bound applies, and the last
 		// candidate runs free.
-		assert_eq!(attempt_deadline(0, 2, now, None), Some(now + CONNECT_ATTEMPT));
-		assert_eq!(attempt_deadline(1, 2, now, None), None);
+		let free = Limits {
+			budget: None,
+			attempt: None,
+		};
+		assert_eq!(attempt_deadline(0, 2, now, free), Some(now + CONNECT_ATTEMPT));
+		assert_eq!(attempt_deadline(1, 2, now, free), None);
 
 		// A tight budget is split, not spent by whoever asks first. Two seconds
 		// across two candidates is a second each, so the second one still gets a
 		// turn; handing the first the whole window would strand it.
 		let tight = now + Duration::from_secs(2);
 		assert_eq!(
-			attempt_deadline(0, 2, now, Some(tight)),
+			attempt_deadline(0, 2, now, budget(tight)),
 			Some(now + Duration::from_secs(1))
 		);
 		// The last candidate gets what is actually left, which here is all of it
 		// because nothing has been spent yet in this synthetic call.
-		assert_eq!(attempt_deadline(1, 2, now, Some(tight)), Some(tight));
+		assert_eq!(attempt_deadline(1, 2, now, budget(tight)), Some(tight));
 
 		// The share is what a black-holed pair used to exhaust: with the default
 		// 10s window and the 5s bound, two candidates ate it and a reachable third
 		// was never dialed. Now each gets a third.
 		let default_window = now + Duration::from_secs(10);
 		assert_eq!(
-			attempt_deadline(0, 3, now, Some(default_window)),
+			attempt_deadline(0, 3, now, budget(default_window)),
 			Some(now + Duration::from_secs(10) / 3),
 			"a reachable third candidate must still get a turn"
 		);
@@ -2143,18 +2245,71 @@ mod tests {
 		// A budget with room to spare leaves the per-candidate bound in charge, so
 		// one slow address still cannot eat the others' turn.
 		let loose = now + Duration::from_secs(60);
-		assert_eq!(attempt_deadline(0, 2, now, Some(loose)), Some(now + CONNECT_ATTEMPT));
-		assert_eq!(attempt_deadline(1, 2, now, Some(loose)), Some(loose));
+		assert_eq!(attempt_deadline(0, 2, now, budget(loose)), Some(now + CONNECT_ATTEMPT));
+		assert_eq!(attempt_deadline(1, 2, now, budget(loose)), Some(loose));
 	}
 
-	/// Only an attempt with somewhere to fall back on gets the fixed bound.
+	/// A reconnecting loop's per-dial cap bounds a lone candidate too, so one dial to a
+	/// dead server cannot spend the whole retry window.
+	#[test]
+	fn the_per_dial_cap_bounds_a_lone_candidate() {
+		let now = tokio::time::Instant::now();
+		let attempt = Duration::from_millis(2500);
+		let limits = Limits {
+			budget: Some(now + Duration::from_secs(10)),
+			attempt: Some(attempt),
+		};
+		assert_eq!(attempt_deadline(0, 1, now, limits), Some(now + attempt));
+		// Never past the retry window.
+		let tight = Limits {
+			budget: Some(now + Duration::from_secs(1)),
+			attempt: Some(attempt),
+		};
+		assert_eq!(attempt_deadline(0, 1, now, tight), Some(now + Duration::from_secs(1)));
+	}
+
+	/// Only an attempt with somewhere to fall back on gets the fixed bound, and the
+	/// per-dial cap bounds every attempt, the tighter of the two winning.
 	#[test]
 	fn only_a_candidate_with_a_fallback_is_bounded() {
-		assert_eq!(attempt_timeout(0, 1), None, "a lone address");
-		assert_eq!(attempt_timeout(0, 2), Some(CONNECT_ATTEMPT), "one more to try");
-		assert_eq!(attempt_timeout(1, 2), None, "the last of two");
-		assert_eq!(attempt_timeout(1, 3), Some(CONNECT_ATTEMPT), "still one more");
-		assert_eq!(attempt_timeout(2, 3), None, "the last of three");
+		assert_eq!(attempt_timeout(0, 1, None), None, "a lone address");
+		assert_eq!(attempt_timeout(0, 2, None), Some(CONNECT_ATTEMPT), "one more to try");
+		assert_eq!(attempt_timeout(1, 2, None), None, "the last of two");
+		assert_eq!(attempt_timeout(1, 3, None), Some(CONNECT_ATTEMPT), "still one more");
+		assert_eq!(attempt_timeout(2, 3, None), None, "the last of three");
+
+		let cap = Some(Duration::from_secs(2));
+		assert_eq!(attempt_timeout(0, 1, cap), cap, "a lone address, capped");
+		assert_eq!(attempt_timeout(0, 2, cap), cap, "the cap is tighter");
+		let wide = Some(Duration::from_secs(30));
+		assert_eq!(
+			attempt_timeout(0, 2, wide),
+			Some(CONNECT_ATTEMPT),
+			"the fallback bound is tighter"
+		);
+	}
+
+	/// The per-dial cap grows like the delay, so a slow but live server gets through.
+	#[test]
+	fn the_per_dial_cap_grows_up_to_the_max_delay() {
+		let pacing = Pacing::new(&Backoff::default());
+		let first = DEFAULT_ATTEMPT;
+		let second = pacing.next_attempt(first);
+		assert_eq!(second, Duration::from_secs(5), "doubled");
+		assert_eq!(pacing.next_attempt(second), DEFAULT_MAX, "capped at the max delay");
+
+		// A cap configured above the max delay stays where it was put.
+		let wide = Duration::from_secs(8);
+		assert_eq!(pacing.next_attempt(wide), wide);
+	}
+
+	/// The per-dial cap is for retrying: a one-shot dial and a zero leave it off.
+	#[test]
+	fn only_a_reconnecting_loop_caps_each_dial() {
+		let attempt = Duration::from_millis(2500);
+		assert_eq!(attempt_limit(true, attempt), Some(attempt));
+		assert_eq!(attempt_limit(false, attempt), None, "a one-shot dial");
+		assert_eq!(attempt_limit(true, Duration::ZERO), None, "zero means no cap");
 	}
 
 	/// A stream-only server on a free loopback port, publishing `origin`.
