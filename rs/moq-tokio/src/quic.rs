@@ -557,7 +557,7 @@ impl Config {
 }
 
 impl Resolved {
-	/// These knobs for a dialed connection: [`DIAL_IDLE_TIMEOUT`] and [`DIAL_KEEP_ALIVE`]
+	/// These knobs for a dialed connection: a 3s idle timeout and a 1s keep-alive
 	/// when both timers are at their defaults.
 	///
 	/// Only when both are, so a keep-alive someone chose is never left longer than an idle
