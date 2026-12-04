@@ -307,6 +307,25 @@ async fn black_hole() -> (SocketAddr, mpsc::UnboundedReceiver<(tokio::time::Inst
 	(addr, datagrams)
 }
 
+/// The next datagram from a source port other than `port`, within `wait`.
+async fn next_port_other_than(
+	datagrams: &mut mpsc::UnboundedReceiver<(tokio::time::Instant, SocketAddr)>,
+	port: u16,
+	wait: Duration,
+) -> Option<(tokio::time::Instant, SocketAddr)> {
+	tokio::time::timeout(wait, async {
+		loop {
+			let (at, from) = datagrams.recv().await?;
+			if from.port() != port {
+				return Some((at, from));
+			}
+		}
+	})
+	.await
+	.ok()
+	.flatten()
+}
+
 /// The lab's 98 s outage: a dial to a dead server spends the whole retry window, the loop
 /// gives up, and the application connects again on the same client. That new connection must
 /// not dial from the client's original socket, which the balancer still pins to the dead server.
@@ -342,6 +361,26 @@ async fn a_connect_after_a_give_up_starts_from_a_fresh_port() {
 		from.port(),
 		original.port(),
 		"the new connection dialed from the original socket, which the balancer pins to the dead server"
+	);
+}
+
+/// One dial to a dead server is cut off at the per-dial limit (2.5 s by default), well inside
+/// the 10 s retry window, and the next dial of the same loop comes from a fresh port.
+#[tokio::test]
+async fn a_black_holed_dial_times_out_and_the_next_comes_from_a_fresh_port() {
+	let (addr, mut datagrams) = black_hole().await;
+
+	let subscriber = moq_tokio::origin::spawn();
+	let _connection = client(&subscriber, "127.0.0.1:0").connect(url(addr));
+
+	let (first_at, first) = tokio::time::timeout(WAIT, datagrams.recv()).await.unwrap().unwrap();
+	let (second_at, _) = next_port_other_than(&mut datagrams, first.port(), Duration::from_secs(5))
+		.await
+		.expect("no second dial from a fresh port within 5s");
+	let gap = second_at - first_at;
+	assert!(
+		gap >= Duration::from_millis(2400) && gap < Duration::from_millis(5000),
+		"the second dial came {gap:?} after the first, not at the 2.5s per-dial limit"
 	);
 }
 

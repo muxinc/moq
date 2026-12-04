@@ -198,6 +198,9 @@ struct ConnectBackoff {
 
 	#[usage(env = "MOQ_BACKOFF_TIMEOUT", cli("--backoff-timeout"))]
 	timeout: Option<String>,
+
+	#[usage(env = "MOQ_BACKOFF_ATTEMPT", cli("--backoff-attempt"))]
+	attempt: Option<String>,
 }
 
 /// `[connect.goaway]` / `--goaway-*`.
