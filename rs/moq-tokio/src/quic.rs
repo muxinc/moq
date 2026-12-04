@@ -103,6 +103,20 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// another (plus QUIC's probe retransmits) before the peer's timer runs out.
 pub(crate) const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(3);
 
+/// The idle timeout a dialed connection offers when the config leaves both timers at
+/// their defaults.
+///
+/// A client waits on a server that died without a close for as long as the idle timeout
+/// runs, plus up to one keep-alive interval, since its first unanswered ping restarts the
+/// timer. QUIC takes the lower of both ends' offers, so this also sets how long the server
+/// waits on a silent client, which the client's [`DIAL_KEEP_ALIVE`] keeps from happening.
+pub(crate) const DIAL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The keep-alive a dialed connection sends when the config leaves both timers at their
+/// defaults. Under a third of [`DIAL_IDLE_TIMEOUT`], for the same reason as
+/// [`DEFAULT_KEEP_ALIVE`].
+pub(crate) const DIAL_KEEP_ALIVE: Duration = Duration::from_secs(1);
+
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, usage::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -139,7 +153,10 @@ pub struct Config {
 
 	/// Idle timeout before an inactive connection is dropped. Defaults to 10s.
 	///
-	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it.
+	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it. A
+	/// dialed connection whose config leaves this and [`keep_alive`](Self::keep_alive)
+	/// at their defaults offers 3s instead, so a client notices a server that died
+	/// without a close in about 4s.
 	#[usage(skip)]
 	#[serde(with = "crate::cli::duration::serde_duration")]
 	pub idle_timeout: Duration,
@@ -155,7 +172,8 @@ pub struct Config {
 	#[serde(default, rename = "__cli_idle_timeout", skip_serializing_if = "Option::is_none")]
 	idle_timeout_arg: Option<CliDuration>,
 
-	/// Keep-alive ping interval. Defaults to 3s; set `0s` to disable.
+	/// Keep-alive ping interval. Defaults to 3s, or 1s on a dialed connection that
+	/// leaves [`idle_timeout`](Self::idle_timeout) at its default too; set `0s` to disable.
 	/// Ignored by the iroh backend, which has no keep-alive knob.
 	#[usage(skip)]
 	#[serde(with = "crate::cli::duration::serde_duration")]
@@ -538,6 +556,24 @@ impl Config {
 	}
 }
 
+impl Resolved {
+	/// These knobs for a dialed connection: [`DIAL_IDLE_TIMEOUT`] and [`DIAL_KEEP_ALIVE`]
+	/// when both timers are at their defaults.
+	///
+	/// Only when both are, so a keep-alive someone chose is never left longer than an idle
+	/// timeout they did not. A value equal to the default counts as the default, since a
+	/// typed config cannot tell the two apart; the server side keeps the defaults, which
+	/// also bound every browser and SDK on the other end. What the noq backend dials with,
+	/// for a caller reporting a client's effective timers.
+	pub fn dial(mut self) -> Self {
+		if self.idle_timeout == DEFAULT_IDLE_TIMEOUT && self.keep_alive == Some(DEFAULT_KEEP_ALIVE) {
+			self.idle_timeout = DIAL_IDLE_TIMEOUT;
+			self.keep_alive = Some(DIAL_KEEP_ALIVE);
+		}
+		self
+	}
+}
+
 /// QUIC carries `max_idle_timeout` as a varint of milliseconds, so anything past this
 /// can't go on the wire.
 #[cfg(feature = "_transport")]
@@ -682,6 +718,50 @@ mod tests {
 		assert!(!quic.mtu_discovery);
 		assert_eq!(quic.gso, None);
 		assert!(!quic.gso_disabled());
+	}
+
+	/// A dial left at the defaults detects a dead server faster; anything set is kept.
+	#[test]
+	fn a_dial_left_at_the_defaults_uses_the_shorter_timers() {
+		let dial = Config::default().resolve().dial();
+		assert_eq!(dial.idle_timeout, DIAL_IDLE_TIMEOUT);
+		assert_eq!(dial.keep_alive, Some(DIAL_KEEP_ALIVE));
+
+		let idle = Config {
+			idle_timeout: Duration::from_secs(30),
+			..Default::default()
+		}
+		.resolve()
+		.dial();
+		assert_eq!(idle.idle_timeout, Duration::from_secs(30));
+		assert_eq!(idle.keep_alive, Some(DEFAULT_KEEP_ALIVE));
+
+		let keep_alive = Config {
+			keep_alive: Duration::from_secs(5),
+			..Default::default()
+		}
+		.resolve()
+		.dial();
+		assert_eq!(
+			keep_alive.idle_timeout, DEFAULT_IDLE_TIMEOUT,
+			"never under a chosen keep-alive"
+		);
+		assert_eq!(keep_alive.keep_alive, Some(Duration::from_secs(5)));
+
+		let off = Config {
+			keep_alive: Duration::ZERO,
+			..Default::default()
+		}
+		.resolve()
+		.dial();
+		assert_eq!(off.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+		assert_eq!(off.keep_alive, None);
+
+		// The flags' defaults are the defaults too.
+		let parsed = parse(&[]).resolve().dial();
+		assert_eq!(parsed.idle_timeout, DIAL_IDLE_TIMEOUT);
+		let parsed = parse(&["--quic-idle-timeout", "20s"]).resolve().dial();
+		assert_eq!(parsed.idle_timeout, Duration::from_secs(20));
 	}
 
 	#[test]

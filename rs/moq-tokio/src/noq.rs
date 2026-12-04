@@ -336,7 +336,7 @@ impl NoqClient {
 		let dialer = Arc::new(Dialer::bind(resolved.bind)?);
 
 		let mut transport = noq::TransportConfig::default();
-		let quic = quic.resolve();
+		let quic = quic.resolve().dial();
 		apply_transport(&mut transport, &quic);
 		apply_qlog(&mut transport, &quic, "client")?;
 		let transport = Arc::new(transport);

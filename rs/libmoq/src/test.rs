@@ -4178,7 +4178,8 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	let config = moq_client_defaults();
 
 	let expected = crate::client::Config::default();
-	let quic = moq_tokio::quic::Resolved::default();
+	// A dial offers its own timers when the config leaves them at the shared defaults.
+	let quic = moq_tokio::quic::Resolved::default().dial();
 	let connect = expected.connect.resolve();
 
 	assert!(config.has_connect_timeout);

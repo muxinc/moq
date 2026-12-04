@@ -398,3 +398,36 @@ async fn healthy_connections_share_the_client_socket() {
 	let (second, _session) = recv(&mut accepted).await;
 	assert_eq!(first.port(), second.port(), "a healthy client left its shared socket");
 }
+
+/// A server that dies without a close is noticed in about 4 s with the default config: the
+/// dial offers a 3 s idle timeout, which QUIC takes over the server's longer one, and a 1 s
+/// keep-alive, whose first unanswered ping restarts that timer once.
+#[tokio::test]
+async fn a_dead_server_is_noticed_in_about_three_seconds() {
+	let (addr, mut accepted, _task) = serve(moq_tokio::origin::spawn(), Default::default()).await;
+	let balancer = pin_flows([addr, addr]).await;
+
+	let subscriber = moq_tokio::origin::spawn();
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	config.bind = Some("127.0.0.1:0".parse().unwrap());
+	let client = config.init(Default::default()).unwrap().with_subscriber(subscriber);
+	let mut connection = client.connect(url(balancer.addr));
+	let _session = recv(&mut accepted).await;
+	let status = tokio::time::timeout(WAIT, connection.status()).await.unwrap().unwrap();
+	assert_eq!(status, moq_tokio::Status::Connected);
+
+	// The server dies: nothing reaches it and nothing comes back.
+	balancer.down[0].store(true, Ordering::SeqCst);
+	let died = tokio::time::Instant::now();
+	let status = tokio::time::timeout(Duration::from_secs(15), connection.status())
+		.await
+		.expect("the drop was never noticed")
+		.unwrap();
+	assert_eq!(status, moq_tokio::Status::Disconnected);
+	let noticed = died.elapsed();
+	assert!(
+		noticed >= Duration::from_millis(2500) && noticed < Duration::from_secs(7),
+		"the dead server was noticed after {noticed:?}, not after the 3s idle timeout"
+	);
+}
