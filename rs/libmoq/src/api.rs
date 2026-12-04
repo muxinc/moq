@@ -1088,7 +1088,8 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 		dst.backoff_timeout_us = micros(config.connect.backoff.timeout);
 		dst.has_backoff_timeout = true;
 
-		let quic = config.quic.resolve();
+		// The timers a dial actually offers, which differ from the shared defaults.
+		let quic = config.quic.resolve().dial();
 		dst.quic_max_streams = quic.max_streams;
 		dst.has_quic_max_streams = true;
 		dst.quic_idle_timeout_us = micros(quic.idle_timeout);
