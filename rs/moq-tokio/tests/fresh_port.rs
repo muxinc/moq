@@ -289,3 +289,73 @@ async fn a_failed_dial_retries_from_a_fresh_port() {
 	assert_ne!(first.port(), second.port(), "the retry reused the failed dial's port");
 	assert!(accepted_a.try_recv().is_err(), "a dial reached the dead server");
 }
+
+/// A server that died behind a balancer: it swallows every datagram and answers none, and
+/// reports when each arrived and the address it came from.
+async fn black_hole() -> (SocketAddr, mpsc::UnboundedReceiver<(tokio::time::Instant, SocketAddr)>) {
+	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let addr = socket.local_addr().unwrap();
+	let (seen, datagrams) = mpsc::unbounded_channel();
+	tokio::spawn(async move {
+		let mut buf = vec![0; u16::MAX as usize];
+		while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+			if seen.send((tokio::time::Instant::now(), from)).is_err() {
+				break;
+			}
+		}
+	});
+	(addr, datagrams)
+}
+
+/// The lab's 98 s outage: a dial to a dead server spends the whole retry window, the loop
+/// gives up, and the application connects again on the same client. That new connection must
+/// not dial from the client's original socket, which the balancer still pins to the dead server.
+#[tokio::test]
+async fn a_connect_after_a_give_up_starts_from_a_fresh_port() {
+	let (addr, mut datagrams) = black_hole().await;
+
+	let subscriber = moq_tokio::origin::spawn();
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	config.bind = Some("127.0.0.1:0".parse().unwrap());
+	// A retry window shorter than one dial's own limit: the lone dial spends all of it.
+	config.backoff.timeout = Duration::from_secs(1);
+	let client = config.init(Default::default()).unwrap().with_subscriber(subscriber);
+
+	let given_up = client.connect(url(addr));
+	let (_, original) = tokio::time::timeout(WAIT, datagrams.recv()).await.unwrap().unwrap();
+	tokio::time::timeout(WAIT, given_up.closed())
+		.await
+		.expect("the loop never gave up")
+		.expect_err("the loop stopped without an error");
+
+	// Late retransmits of the abandoned dial come from the original port; skip past them.
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	while datagrams.try_recv().is_ok() {}
+
+	let _again = client.connect(url(addr));
+	let (_, from) = tokio::time::timeout(WAIT, datagrams.recv())
+		.await
+		.expect("the new connection never dialed")
+		.unwrap();
+	assert_ne!(
+		from.port(),
+		original.port(),
+		"the new connection dialed from the original socket, which the balancer pins to the dead server"
+	);
+}
+
+/// Until a connection redials or fails, every new connection of a client dials from the one
+/// socket its clones share.
+#[tokio::test]
+async fn healthy_connections_share_the_client_socket() {
+	let (addr, mut accepted, _task) = serve(moq_tokio::origin::spawn(), Default::default()).await;
+
+	let subscriber = moq_tokio::origin::spawn();
+	let client = client(&subscriber, "127.0.0.1:0");
+	let _first = client.connect(url(addr));
+	let (first, _session) = recv(&mut accepted).await;
+	let _second = client.clone().connect(url(addr));
+	let (second, _session) = recv(&mut accepted).await;
+	assert_eq!(first.port(), second.port(), "a healthy client left its shared socket");
+}

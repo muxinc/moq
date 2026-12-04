@@ -722,7 +722,13 @@ impl Connection {
 				recv_bw,
 				closed: task_closed,
 			};
-			if let Err(err) = Self::run(&shared, client, addrs).await {
+			let mut client = client;
+			if let Err(err) = Self::run(&shared, &mut client, addrs).await {
+				// Before the failure is published: an application woken by it connects
+				// again, and that connection must not dial from the socket this one may
+				// have left pinned to a dead server.
+				#[cfg(feature = "noq")]
+				client.retire_shared_port();
 				// In one-shot mode the session ending is the expected lifecycle, and
 				// its close reason arrives here; don't dress it up as a loop failure.
 				match reconnect {
@@ -811,9 +817,7 @@ impl Connection {
 		Ok(session.and(predecessor)?)
 	}
 
-	async fn run(shared: &Shared, client: Client, addrs: Addrs) -> crate::Result<()> {
-		#[cfg(feature = "noq")]
-		let mut client = client;
+	async fn run(shared: &Shared, client: &mut Client, addrs: Addrs) -> crate::Result<()> {
 		let backoff = client.backoff.clone();
 		let goaway = client.goaway.resolve();
 		let pacing = Pacing::new(&backoff);
@@ -828,9 +832,10 @@ impl Connection {
 		let mut addrs = addrs;
 		// An old session kept alive after a GOAWAY so its in-flight groups finish.
 		let mut draining: Option<Draining> = None;
-		// The first dial uses the socket this client's clones share; every redial binds its own.
+		// The first dial uses the socket this client's clones share, unless an earlier loop
+		// redialed or failed and so retired it; every redial binds its own.
 		#[cfg(feature = "noq")]
-		let mut redial = false;
+		let mut redial = client.shared_port_retired();
 
 		loop {
 			if !timeout.is_zero() && retry_start.elapsed() >= timeout {
@@ -852,7 +857,7 @@ impl Connection {
 
 			let budget = retry_budget(client.reconnect, retry_start, timeout);
 
-			match Self::dial_any(shared, &client, &addrs, &mut draining, budget).await {
+			match Self::dial_any(shared, client, &addrs, &mut draining, budget).await {
 				Ok((addr, session)) => {
 					let url = addr.url().clone();
 					tracing::info!(peer = %Endpoint(&url), "connected");
