@@ -331,14 +331,14 @@ struct Dialers {
 }
 
 impl NoqClient {
-	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
+	/// Bind a client that dials with these QUIC knobs, from [`crate::client::Config::dial_quic`].
+	pub fn new(config: &connect::Config, quic: &Resolved) -> Result<Self> {
 		let resolved = config.resolve();
 		let dialer = Arc::new(Dialer::bind(resolved.bind)?);
 
 		let mut transport = noq::TransportConfig::default();
-		let quic = quic.resolve().dial();
-		apply_transport(&mut transport, &quic);
-		apply_qlog(&mut transport, &quic, "client")?;
+		apply_transport(&mut transport, quic);
+		apply_qlog(&mut transport, quic, "client")?;
 		let transport = Arc::new(transport);
 
 		Ok(Self {
@@ -1118,7 +1118,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = NoqClient::new(&config, &quic).expect("client init");
+		let client = NoqClient::new(&config, &quic.resolve().dial()).expect("client init");
 		let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1217,7 +1217,7 @@ mod tests {
 		};
 
 		let tls = client_config.tls.build().expect("tls config");
-		let client = NoqClient::new(&client_config, &quic).expect("client init");
+		let client = NoqClient::new(&client_config, &quic.resolve().dial()).expect("client init");
 		// Dial the loopback IP directly so the system resolver is never involved.
 		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 

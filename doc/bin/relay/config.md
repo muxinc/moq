@@ -70,10 +70,10 @@ QUIC uses the smaller of the two endpoints' values
 ([RFC 9000 section 10.1](https://www.rfc-editor.org/rfc/rfc9000#section-10.1)),
 so this also bounds the clients and peers on the other end. Keep `keep_alive`
 under a third of it, so a quiet connection that loses one ping still pings
-again before the deadline. A dialed connection, such as a cluster link this
-relay opens, offers 3s with a 1s keep-alive instead when both are at their
-defaults (10s and 3s, written out or not), so it notices a peer that died
-without a close in about 3s.
+again before the deadline. The cluster links this relay dials use these values
+as they are. A client built from `moq-tokio` or `libmoq` offers 3s with a 1s
+keep-alive instead when both are at their defaults (10s and 3s, written out or
+not), so it notices a relay that died without a close in about 3s.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 window under the bandwidth-delay product stalls the sender waiting for credit.

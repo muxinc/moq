@@ -156,7 +156,8 @@ pub struct Config {
 	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it. A
 	/// dialed connection whose config leaves this and [`keep_alive`](Self::keep_alive)
 	/// at their defaults offers 3s instead, so a client notices a server that died
-	/// without a close in about 4s.
+	/// without a close in about 4s, unless its client sets
+	/// [`shared_timers`](crate::client::Config::shared_timers), as a relay's cluster links do.
 	#[usage(skip)]
 	#[serde(with = "crate::cli::duration::serde_duration")]
 	pub idle_timeout: Duration,
@@ -173,7 +174,8 @@ pub struct Config {
 	idle_timeout_arg: Option<CliDuration>,
 
 	/// Keep-alive ping interval. Defaults to 3s, or 1s on a dialed connection that
-	/// leaves [`idle_timeout`](Self::idle_timeout) at its default too; set `0s` to disable.
+	/// leaves [`idle_timeout`](Self::idle_timeout) at its default too (without
+	/// [`shared_timers`](crate::client::Config::shared_timers)); set `0s` to disable.
 	/// Ignored by the iroh backend, which has no keep-alive knob.
 	#[usage(skip)]
 	#[serde(with = "crate::cli::duration::serde_duration")]

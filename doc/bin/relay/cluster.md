@@ -229,10 +229,9 @@ clients decode it.
 
 A peer that crashes or drops off the network sends no goodbye, so a relay only
 learns it is gone when the link goes quiet for [`quic.idle_timeout`](/bin/relay/config#quic).
-A link left at the defaults goes down after 3s: the dialing relay offers 3s with
-a 1s keep-alive when both timers are at their defaults (10s and 3s), and QUIC
-takes the lower offer. Until then its routes stay in place and subscribes through
-them go nowhere. Lower it to fail over faster; raise it if a lossy long-haul
+(10s by default). A relay's cluster dials keep that and the 3s keep-alive,
+rather than the 3s and 1s a client dial offers at the defaults. Until then its
+routes stay in place and subscribes through them go nowhere. Lower it to fail over faster; raise it if a lossy long-haul
 link drops while the peer is still alive, and keep `quic.keep_alive` well under
 it.
 

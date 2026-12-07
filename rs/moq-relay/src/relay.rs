@@ -221,7 +221,7 @@ impl Relay {
 			true => server_config.init_streams()?,
 			false => server_config.init()?,
 		};
-		let client = config.connect.clone().init(config.quic.clone())?;
+		let client = cluster::dial_config(config.connect.clone(), config.quic.clone()).init()?;
 
 		// `None` for a stream-only server (no QUIC); any other error is real.
 		#[cfg(all(target_os = "linux", feature = "_uring"))]
@@ -374,7 +374,8 @@ impl Relay {
 	}
 
 	/// The client used to dial cluster peers. Already handed to [`Self::cluster`];
-	/// clone it for your own outbound dials so they share the connection config.
+	/// clone it for your own outbound dials so they share the connection config,
+	/// including the cluster's 10s idle timeout and 3s keep-alive at the defaults.
 	pub fn client(&self) -> &moq_tokio::Client {
 		&self.client
 	}

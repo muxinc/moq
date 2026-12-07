@@ -926,6 +926,22 @@ struct Work {
 	discovery: Option<moq_tokio::mdns::Discovery>,
 }
 
+/// The client config every cluster dial is built from.
+///
+/// A link between relays keeps the shared QUIC timers (10s idle, 3s keep-alive) when the
+/// config leaves them at the defaults, rather than the 3s / 1s a client dial offers, so a
+/// lossy long-haul path does not drop the mesh while the peer is still alive.
+pub(crate) fn dial_config(
+	connect: moq_tokio::connect::Config,
+	quic: moq_tokio::quic::Config,
+) -> moq_tokio::client::Config {
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = connect;
+	config.quic = quic;
+	config.shared_timers = true;
+	config
+}
+
 /// A relay cluster built around a single [`origin::Producer`].
 ///
 /// Local sessions and remote cluster connections all publish into the same
@@ -1048,7 +1064,9 @@ impl Cluster {
 	/// Attach a QUIC client used to dial cluster peers.
 	///
 	/// Required when `config.connect` is non-empty; [`start`](Self::start) returns
-	/// an error otherwise.
+	/// an error otherwise. Build it with
+	/// [`shared_timers`](moq_tokio::client::Config::shared_timers) set, as the relay does,
+	/// so a link left at the defaults keeps the 10s idle timeout.
 	pub fn with_client(mut self, client: moq_tokio::Client) -> Self {
 		self.client = Some(client);
 		self
@@ -1749,7 +1767,7 @@ impl Cluster {
 			connect.tls.fingerprint = vec![fingerprint.to_string()];
 		}
 		let quic = self.quic.clone().unwrap_or_default();
-		Ok(connect.init(quic)?)
+		Ok(dial_config(connect, quic).init()?)
 	}
 
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
@@ -2003,6 +2021,25 @@ mod tests {
 
 	fn new_cluster(config: Config) -> anyhow::Result<Cluster> {
 		Cluster::new(Options::new(config))
+	}
+
+	/// A relay left at the defaults dials its cluster peers with the shared 10s idle
+	/// timeout and 3s keep-alive, while a client dial left at them offers 3s / 1s.
+	#[test]
+	fn a_cluster_dial_keeps_the_shared_timers() {
+		let _env = crate::test_env::EnvGuard::lock();
+		let config = RelayConfig::parse_and_merge(["moq-relay"]).expect("config load");
+
+		let link = dial_config(config.connect.clone(), config.quic.clone()).dial_quic();
+		assert_eq!(link.idle_timeout, std::time::Duration::from_secs(10));
+		assert_eq!(link.keep_alive, Some(std::time::Duration::from_secs(3)));
+
+		let mut client = moq_tokio::client::Config::default();
+		client.connect = config.connect;
+		client.quic = config.quic;
+		let client = client.dial_quic();
+		assert_eq!(client.idle_timeout, std::time::Duration::from_secs(3));
+		assert_eq!(client.keep_alive, Some(std::time::Duration::from_secs(1)));
 	}
 
 	#[tokio::test]

@@ -27,12 +27,27 @@ pub struct Config {
 
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
+
+	/// Dial with [`quic`](Self::quic)'s timers as they are, never the shorter ones a dial
+	/// left at the defaults offers (see [`quic::Resolved::dial`](crate::quic::Resolved::dial)).
+	///
+	/// For a long-lived link between servers, such as a relay's cluster links, which should
+	/// ride out a lossy path for the shared 10s rather than drop after 3s.
+	pub shared_timers: bool,
 }
 
 impl Config {
 	/// Build the [`Client`] this config describes.
 	pub fn init(self) -> crate::Result<Client> {
 		Client::new(self)
+	}
+
+	/// The QUIC knobs this client dials with.
+	pub fn dial_quic(&self) -> crate::quic::Resolved {
+		match self.shared_timers {
+			true => self.quic.resolve(),
+			false => self.quic.resolve().dial(),
+		}
 	}
 }
 
@@ -102,6 +117,8 @@ impl Client {
 	/// Build a client from its config, binding the QUIC socket up front.
 	#[cfg(feature = "_transport")]
 	pub fn new(config: Config) -> crate::Result<Self> {
+		#[cfg(feature = "noq")]
+		let dial_quic = config.dial_quic();
 		let Config {
 			connect: config, quic, ..
 		} = config;
@@ -122,7 +139,7 @@ impl Client {
 		let tls = config.tls.build()?;
 
 		#[cfg(feature = "noq")]
-		let noq = Some(crate::noq::NoqClient::new(&config, &quic)?);
+		let noq = Some(crate::noq::NoqClient::new(&config, &dial_quic)?);
 
 		let versions = config.versions();
 		// Read before the struct literal below moves fields out of `config`.
@@ -709,6 +726,29 @@ async fn connect_session<S: moq_net::transport::poll::Boxable>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A client dial left at the defaults offers 3s / 1s; one with shared timers keeps
+	/// 10s / 3s, and either keeps a timer someone set.
+	#[test]
+	fn shared_timers_keep_the_shared_defaults() {
+		use crate::quic::{DEFAULT_IDLE_TIMEOUT, DEFAULT_KEEP_ALIVE, DIAL_IDLE_TIMEOUT, DIAL_KEEP_ALIVE};
+		use std::time::Duration;
+
+		let client = Config::default().dial_quic();
+		assert_eq!(client.idle_timeout, DIAL_IDLE_TIMEOUT);
+		assert_eq!(client.keep_alive, Some(DIAL_KEEP_ALIVE));
+
+		let mut shared = Config {
+			shared_timers: true,
+			..Default::default()
+		};
+		let link = shared.dial_quic();
+		assert_eq!(link.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+		assert_eq!(link.keep_alive, Some(DEFAULT_KEEP_ALIVE));
+
+		shared.quic.idle_timeout = Duration::from_secs(30);
+		assert_eq!(shared.dial_quic().idle_timeout, Duration::from_secs(30));
+	}
 
 	#[cfg(feature = "noq")]
 	#[tokio::test]
