@@ -665,9 +665,9 @@ impl StreamsState {
 
 	/// The offset just past the data received so far on `id`
 	///
-	/// `None` if `id` cannot receive data now, such as a closed stream or our own
-	/// unidirectional one. On an ordered transport, data at any other offset is a protocol
-	/// violation.
+	/// `None` if `id` cannot receive data now, such as a closed stream, our own unidirectional
+	/// one, or one the peer reset that owes no more data, whose later frames are dropped
+	/// unread. On an ordered transport, data at any other offset is a protocol violation.
 	pub(crate) fn rx_offset(&self, id: StreamId) -> Option<u64> {
 		// A peer stream not opened yet, or opened implicitly and untouched, starts at offset 0 too
 		if id.initiator() != self.side
@@ -676,9 +676,17 @@ impl StreamsState {
 		{
 			return Some(0);
 		}
-		let recv = self.recv.get(&id)?;
-		// Present but unopened: the peer may send on it, starting at offset 0
-		Some(recv.as_ref().map_or(0, |r| r.data_end))
+		match self.recv.get(&id)? {
+			// Present but unopened: the peer may send on it, starting at offset 0
+			None => Some(0),
+			Some(recv) => recv.is_receiving().then_some(recv.data_end),
+		}
+	}
+
+	/// The offset just past the data received on `id`, even once a reset ended it, or `None`
+	/// for a stream with no receive state
+	pub(crate) fn received_end(&self, id: StreamId) -> Option<u64> {
+		self.recv.get(&id)?.as_ref().map(|recv| recv.data_end)
 	}
 
 	/// Whether MAX_STREAM_DATA frames could be sent for stream `id`
