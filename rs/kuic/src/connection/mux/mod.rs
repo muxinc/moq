@@ -874,12 +874,13 @@ impl Connection {
 				}
 				self.on_stream(stream, allocation)?;
 			}
-			frame::Frame::ResetStream(reset) => {
+			frame::Frame::ResetStream(mut reset) => {
 				if reset.reliable_size.is_some() && self.config.version != Version::QMux02 {
 					let mut err = TransportError::FRAME_ENCODING_ERROR("unsupported RESET_STREAM_AT");
 					err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 					return Err(err);
 				}
+				self.raise_short_reset(&mut reset);
 				if self.streams.received_reset(reset)? {
 					self.pending.max_data = true;
 				}
@@ -943,6 +944,35 @@ impl Connection {
 			}
 		}
 		Ok(())
+	}
+
+	/// Take the data already received as the final size of a RESET_STREAM that names less
+	///
+	/// Published `@moq/qmux` releases up to 0.3.6 (the JS QMux; fixed in 0.4.0) advance a
+	/// stream's offset only once a STREAM frame finishes writing, so a STOP_SENDING that arrives
+	/// while one is mid-write answers with a RESET_STREAM whose final size leaves that frame out,
+	/// written after it. RFC 9000 section 4.5 makes that a FINAL_SIZE_ERROR, which ends the whole
+	/// connection: a WebSocket publisher lost every broadcast whenever a relay cancelled a group
+	/// it was writing. On an ordered transport the data received is exactly what the peer sent
+	/// before the reset, so it is the final size the peer meant and the credit it counted. The
+	/// STREAM frames such a peer writes after its reset are dropped as for any reset stream,
+	/// uncounted, as the peer counted them. Remove once no supported client sends with
+	/// `@moq/qmux` older than 0.4.0.
+	fn raise_short_reset(&mut self, reset: &mut frame::ResetStream) {
+		let Some(received) = self.streams.rx_offset(reset.id) else {
+			return;
+		};
+		if received <= reset.final_offset.into_inner() {
+			return;
+		}
+		debug!(
+			stream = %reset.id,
+			final_size = reset.final_offset.into_inner(),
+			received,
+			"RESET_STREAM below the data received; taking the data's end as its final size"
+		);
+		// Received data never reaches 2^62: a STREAM frame ending there is refused first
+		reset.final_offset = VarInt::from_u64(received).expect("received offsets fit a varint");
 	}
 
 	fn on_stream(&mut self, stream: frame::Stream, allocation: usize) -> Result<(), TransportError> {

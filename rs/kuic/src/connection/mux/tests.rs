@@ -625,6 +625,89 @@ fn a_due_ping_wakes_the_transmitter() {
 	assert!(pair.client.poll_transmit(&kio::Waiter::noop(), pair.now).is_ready());
 }
 
+/// One STREAM frame with its Offset and Length fields
+fn stream_frame(id: StreamId, offset: u64, data: &[u8]) -> Bytes {
+	let mut frame = Vec::new();
+	frame.write_var(0x0e);
+	frame.write_var(id.0);
+	frame.write_var(offset);
+	frame.write_var(data.len() as u64);
+	frame.extend_from_slice(data);
+	frame.into()
+}
+
+fn reset_frame(id: StreamId, code: u64, final_size: u64) -> Bytes {
+	let mut frame = Vec::new();
+	frame.write(FrameType::RESET_STREAM);
+	frame.write_var(id.0);
+	frame.write_var(code);
+	frame.write_var(final_size);
+	frame.into()
+}
+
+/// `@moq/qmux` up to 0.3.6 answers a STOP_SENDING that lands while a STREAM frame is mid-write
+/// with a RESET_STREAM whose final size leaves that frame out, then writes the rest of its
+/// chunk. The reset takes the data received as its final size rather than closing the
+/// connection with FINAL_SIZE_ERROR, whether the stream was stopped or still being read.
+#[test]
+fn a_reset_below_the_data_received_keeps_the_connection() {
+	for &version in Version::ALL {
+		for stopped in [true, false] {
+			let mut pair = Pair::new(config(version));
+			let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+			pair.client.send_stream(id).write(&mut &[1u8; 1000][..]).unwrap();
+			pair.drive();
+			let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
+			if stopped {
+				pair.server.recv_stream(accepted).stop(VarInt::from_u32(1)).unwrap();
+			}
+
+			// What the JS sender writes: the frame in flight, the reset naming the offset before
+			// it, and the next frame of the same write
+			let now = pair.now;
+			pair.server.handle_record(stream_frame(id, 1000, &[2u8; 1000]), now);
+			pair.server.handle_record(reset_frame(id, 5, 1000), now);
+			pair.server.handle_record(stream_frame(id, 2000, &[3u8; 1000]), now);
+			if let Some(err) = lost(&mut pair.server) {
+				panic!("{version:?} stopped={stopped}: {err:?}");
+			}
+
+			if !stopped {
+				let mut recv = pair.server.recv_stream(accepted);
+				let mut read = 0;
+				let err = loop {
+					match recv.try_lease(1) {
+						Poll::Ready(Ok(mut lease)) => {
+							read += lease.remaining();
+							lease.advance(lease.remaining());
+							recv.release(lease);
+						}
+						Poll::Ready(Err(err)) => break err,
+						Poll::Pending => panic!("{version:?}: the reset never reached the reader"),
+					}
+				};
+				assert_eq!(err, recv::Error::Reset(VarInt::from_u32(5)), "{version:?}");
+				assert!(read <= 2000, "{version:?}: read {read} bytes past the reset");
+			}
+
+			// The connection still carries the next stream
+			pair.drive();
+			let next = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+			pair.client.send_stream(next).write(&mut &b"next"[..]).unwrap();
+			pair.client.send_stream(next).finish().unwrap();
+			pair.drive();
+			let next = pair.server.streams().accept(Dir::Uni).unwrap();
+			assert_eq!(
+				read_all(&mut pair.server, next),
+				(b"next".to_vec(), true),
+				"{version:?}"
+			);
+			assert!(lost(&mut pair.server).is_none(), "{version:?} stopped={stopped}");
+			assert!(lost(&mut pair.client).is_none(), "{version:?} stopped={stopped}");
+		}
+	}
+}
+
 #[test]
 fn reset_stream_at_needs_draft02() {
 	let mut reset = Vec::new();

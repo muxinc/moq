@@ -978,6 +978,99 @@ async fn an_oversized_websocket_message_is_a_frame_encoding_error() {
 	}
 }
 
+/// A WebSocket publisher on `@moq/qmux` up to 0.3.6 (the JS QMux) answers a STOP_SENDING that
+/// lands while a STREAM frame is mid-write with a RESET_STREAM whose final size leaves that frame
+/// out, then writes the rest of its chunk. A relay stops a group stream whenever its last
+/// subscriber leaves mid-group, and moq-relay 0.22.0 closed the publisher's whole connection
+/// with FINAL_SIZE_ERROR ("lower than high water mark") over it. The session stays up, and
+/// the publisher's next stream arrives.
+#[tokio::test(start_paused = true)]
+async fn a_websocket_publisher_resetting_below_its_data_keeps_the_session() {
+	use futures::{SinkExt, StreamExt};
+	use tokio_tungstenite::{
+		WebSocketStream,
+		tungstenite::{Message, protocol::Role},
+	};
+
+	use crate::transport::WsTransport;
+
+	fn varint(buf: &mut BytesMut, value: u64) {
+		VarInt::from_u64(value).unwrap().encode(buf);
+	}
+	// STREAM with Offset and Length
+	fn stream(id: u64, offset: u64, data: &[u8]) -> Message {
+		let mut frame = BytesMut::new();
+		for value in [0x0e, id, offset, data.len() as u64] {
+			varint(&mut frame, value);
+		}
+		frame.extend_from_slice(data);
+		Message::Binary(frame.freeze())
+	}
+	fn stream_fin(id: u64, offset: u64, data: &[u8]) -> Message {
+		let mut frame = BytesMut::new();
+		for value in [0x0f, id, offset, data.len() as u64] {
+			varint(&mut frame, value);
+		}
+		frame.extend_from_slice(data);
+		Message::Binary(frame.freeze())
+	}
+	fn reset(id: u64, code: u64, final_size: u64) -> Message {
+		let mut frame = BytesMut::new();
+		for value in [0x04, id, code, final_size] {
+			varint(&mut frame, value);
+		}
+		Message::Binary(frame.freeze())
+	}
+
+	// The client's first two unidirectional streams
+	const GROUP: u64 = 2;
+	const NEXT: u64 = 6;
+	const FRAME: usize = 4096;
+
+	for version in [Version::QMux01, Version::QMux02] {
+		let config = config(version);
+		let (server, raw) = tokio::io::duplex(PIPE);
+		let ws = WebSocketStream::from_raw_socket(server, Role::Server, Some(crate::ws::capped(&config))).await;
+		let session = spawn(Session::new(WsTransport::new(ws, Address::Uri), Side::Server, config.clone()).unwrap());
+
+		// The publisher: its transport parameters from a real connection, then frames by hand
+		let (mut raw, mut from_relay) = WebSocketStream::from_raw_socket(raw, Role::Client, None).await.split();
+		tokio::spawn(async move { while let Some(Ok(_)) = from_relay.next().await {} });
+		let mut publisher = mux::Connection::new(config.to_mux().unwrap(), Side::Client, kio::clock::now());
+		let Poll::Ready(params) = publisher.poll_transmit(&kio::Waiter::noop(), kio::clock::now()) else {
+			panic!("no transport parameters");
+		};
+		raw.send(Message::Binary(params)).await.unwrap();
+
+		// A group stream's first frame, which the relay starts reading, then stops: its last
+		// subscriber left mid-group
+		raw.send(stream(GROUP, 0, &[1; FRAME])).await.unwrap();
+		let mut group = session.accept_uni().await.unwrap();
+		assert!(group.read_chunk(usize::MAX).await.unwrap().is_some());
+		group.stop(1);
+
+		// The frame that was mid-write, the reset naming the offset before it, and the next frame
+		// of the same write
+		let frame = FRAME as u64;
+		raw.send(stream(GROUP, frame, &[2; FRAME])).await.unwrap();
+		raw.send(reset(GROUP, 1, frame)).await.unwrap();
+		raw.send(stream(GROUP, 2 * frame, &[3; FRAME])).await.unwrap();
+
+		// The next group still arrives
+		raw.send(stream_fin(NEXT, 0, b"next group")).await.unwrap();
+		let mut next = session
+			.accept_uni()
+			.await
+			.unwrap_or_else(|err| panic!("{version:?}: session ended: {err}"));
+		assert_eq!(read_all(&mut next).await.unwrap(), "next group", "{version:?}");
+		let mut closed = std::pin::pin!(session.closed());
+		assert!(
+			futures_poll_once(&mut closed).await.is_none(),
+			"{version:?}: session closed"
+		);
+	}
+}
+
 /// A socket whose counts a test sets, and which tallies how often they are read.
 #[derive(Default)]
 struct CountedSocket {
