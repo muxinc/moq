@@ -1,6 +1,6 @@
-[2m2026-12-07T07:02:31.001223Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m3206801279514850
-[2m2026-12-07T07:02:31.006466Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
-[2m2026-12-07T07:02:31.006494Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
-[2m2026-12-07T07:02:31.006732Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
-[2m2026-12-07T07:02:31.006853Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://moqt.nokiaresearch.com:4443
-[2m2026-12-07T07:02:31.007408Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0m788d6773ef47cd3d32ebf27e8121d6cb
+[2m2026-12-07T08:09:39.050431Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m3794592646958908
+[2m2026-12-07T08:09:39.055920Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
+[2m2026-12-07T08:09:39.055942Z[0m [33m WARN[0m [2mkuic_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
+[2m2026-12-07T08:09:39.056088Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
+[2m2026-12-07T08:09:39.056155Z[0m [32m INFO[0m [2mmoq[0m[2m:[0m publisher identity [3midentity[0m[2m=[0m8f4b8c914e52ee1e41e625562b34d5d0
+[2m2026-12-07T08:09:39.056277Z[0m [32m INFO[0m [2mmoq_net::reconnect[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://moqt.nokiaresearch.com:4443
