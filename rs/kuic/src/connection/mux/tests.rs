@@ -663,11 +663,12 @@ fn a_reset_below_the_data_received_keeps_the_connection() {
 			}
 
 			// What the JS sender writes: the frame in flight, the reset naming the offset before
-			// it, and the next frame of the same write
+			// it, and the rest of the same write
 			let now = pair.now;
 			pair.server.handle_record(stream_frame(id, 1000, &[2u8; 1000]), now);
 			pair.server.handle_record(reset_frame(id, 5, 1000), now);
 			pair.server.handle_record(stream_frame(id, 2000, &[3u8; 1000]), now);
+			pair.server.handle_record(stream_frame(id, 3000, &[4u8; 1000]), now);
 			if let Some(err) = lost(&mut pair.server) {
 				panic!("{version:?} stopped={stopped}: {err:?}");
 			}

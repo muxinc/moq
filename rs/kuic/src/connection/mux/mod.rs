@@ -955,11 +955,12 @@ impl Connection {
 	/// connection: a WebSocket publisher lost every broadcast whenever a relay cancelled a group
 	/// it was writing. On an ordered transport the data received is exactly what the peer sent
 	/// before the reset, so it is the final size the peer meant and the credit it counted. The
-	/// STREAM frames such a peer writes after its reset are dropped as for any reset stream,
-	/// uncounted, as the peer counted them. Remove once no supported client sends with
-	/// `@moq/qmux` older than 0.4.0.
+	/// STREAM frames such a peer writes after its reset are dropped unread and uncounted, as the
+	/// peer counted them, since a reset stream that owes no data expects no offset
+	/// (`StreamsState::rx_offset`). Remove once no
+	/// supported client sends with `@moq/qmux` older than 0.4.0.
 	fn raise_short_reset(&mut self, reset: &mut frame::ResetStream) {
-		let Some(received) = self.streams.rx_offset(reset.id) else {
+		let Some(received) = self.streams.received_end(reset.id) else {
 			return;
 		};
 		if received <= reset.final_offset.into_inner() {

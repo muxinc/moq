@@ -1049,12 +1049,13 @@ async fn a_websocket_publisher_resetting_below_its_data_keeps_the_session() {
 		assert!(group.read_chunk(usize::MAX).await.unwrap().is_some());
 		group.stop(1);
 
-		// The frame that was mid-write, the reset naming the offset before it, and the next frame
-		// of the same write
+		// The frame that was mid-write, the reset naming the offset before it, and the rest of
+		// the same write
 		let frame = FRAME as u64;
 		raw.send(stream(GROUP, frame, &[2; FRAME])).await.unwrap();
 		raw.send(reset(GROUP, 1, frame)).await.unwrap();
 		raw.send(stream(GROUP, 2 * frame, &[3; FRAME])).await.unwrap();
+		raw.send(stream(GROUP, 3 * frame, &[4; FRAME])).await.unwrap();
 
 		// The next group still arrives
 		raw.send(stream_fin(NEXT, 0, b"next group")).await.unwrap();
