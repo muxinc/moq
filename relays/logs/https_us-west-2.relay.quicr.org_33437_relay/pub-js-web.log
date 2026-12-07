@@ -1,0 +1,18 @@
+publishing smoke-js-web-4372-8413.hang (fake camera, vite) to https://us-west-2.relay.quicr.org:33437/relay
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+[page] negotiated protocol: moqt-18
+[page] https://us-west-2.relay.quicr.org:33437 connected via WebTransport
+[page] https://us-west-2.relay.quicr.org:33437 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[] bytes=[0xf1:22B]
+[page] publish ok: broadcast=smoke-js-web-4372-8413.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4372-8413.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4372-8413.hang track=audio
+[page] publish done: broadcast=smoke-js-web-4372-8413.hang track=audio
+[page] publish done: broadcast=smoke-js-web-4372-8413.hang track=catalog.json
+[page] error processing bidi stream NetworkError: The stream was aborted by the remote server
+    at e.write (http://localhost:44019/assets/index-Dwxun2QX.js:1:47531)
+    at N_ (http://localhost:44019/assets/index-Dwxun2QX.js:1:334544)
+    at async #h (http://localhost:44019/assets/connection-CHjRAAM4.js:1:38422)
+    at async #m (http://localhost:44019/assets/connection-CHjRAAM4.js:1:36585)
+    at async e.serve (http://localhost:44019/assets/connection-CHjRAAM4.js:1:31653)
+    at async #m (http://localhost:44019/assets/connection-CHjRAAM4.js:1:109182)
