@@ -56,6 +56,7 @@ mod tenant_matrix;
 mod transport_peer_history;
 mod upstream_links;
 mod wire_stats;
+mod ws_drain;
 
 /// A certificate handle for a web stack, which only reads it to publish fingerprints.
 fn certificates() -> moq_tokio::tls::Certificates {
