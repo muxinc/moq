@@ -65,10 +65,13 @@ old broadcast instead of resuming it; the RTMP, SRT, and WHIP ingests mint one
 per connection. Among identities every relay ranks routes in [one
 order](/concept/identity#choosing-a-route), ending in a hash of the path with
 the identity, so on moq-lite 07 the relays of a mesh agree on each path's
-stream and a pool's paths spread over its hosts. Seamless failover needs
-moq-lite 07 on every link the route crosses. Over moq-lite 06 and older, or
-moq-transport, the receiving relay mints an identity per announcement, so
-failover onto such a route is announced as a restart. Viewers re-request on a restart, and a relay drops its
+stream and a pool's paths spread over its hosts. Seamless failover, including
+a client moving off a draining relay, needs moq-lite 07 on every link the route
+crosses: a `connect.version` list names `moq-lite-07` before any moq-transport
+draft. Over moq-lite 06 and older, or moq-transport, the receiving relay mints
+an identity per announcement, so failover onto such a route is announced as a
+restart, and a reader on the draining relay's copy keeps it until the drain
+deadline closes it. Viewers re-request on a restart, and a relay drops its
 copy of the old stream, including every path beneath a prefix claim when one
 of them moves to another worker.
 
