@@ -951,6 +951,22 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 	}
 
+	/// End the wait before the next walk at `now`, as if it had run out.
+	///
+	/// For a caller that changed what the failed walk depended on, such as the local UDP port a
+	/// load balancer pins a flow to, so the next walk takes a new path rather than repeating
+	/// the failed one. Only this wait is cut: the delay still grows for the next one, and the
+	/// retry window is still checked before the walk starts. A caller that calls this after
+	/// every failure redials without pause, so it calls it once per run of failures.
+	///
+	/// Ignored unless the policy waits out a retry's backoff, as after
+	/// [`Action::Retrying`]. The wait for a peer restarting in place is left alone.
+	pub fn redial_now(&mut self, now: Instant) {
+		if let Phase::Backoff { until, restart: false } = &mut self.phase {
+			*until = (*until).min(now);
+		}
+	}
+
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.

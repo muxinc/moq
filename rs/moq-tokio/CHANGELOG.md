@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
+### Fixed
+
+- A reconnecting QUIC connection behind a load balancer that pins flows by five-tuple no longer redials a draining or dead relay from the same UDP port. It takes a fresh port when a GOAWAY leads to a redial (under `Restart::Redial` and `Restart::Handoff`) and after the first failed dial round instead of the second, and the first fresh port after a session dials without waiting out the backoff. Once a connection fails a dial or moves, the client's later connections start from fresh ports too, so a connect after a give-up does not dial the pinned socket.
+
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23
 
 ### Fixed

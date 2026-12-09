@@ -336,6 +336,9 @@ impl Bind {
 
 struct Endpoints {
 	closed: bool,
+	/// Whether a new connection's first dial takes a fresh port rather than the socket the
+	/// clones share, which some connection's flow may have left pinned to a dead or draining peer.
+	retired: bool,
 	all: Vec<driver::endpoint::WeakEndpoint>,
 }
 
@@ -379,6 +382,7 @@ impl Client {
 		let quic = endpoint;
 		let endpoints = Arc::new(Mutex::new(Endpoints {
 			closed: false,
+			retired: false,
 			all: vec![quic.downgrade()],
 		}));
 
@@ -397,22 +401,45 @@ impl Client {
 	}
 
 	/// Give only this clone a fresh ephemeral socket; fixed bind ports never move.
-	pub fn fresh_port(&mut self) -> Result<()> {
+	///
+	/// Also retires the shared socket (see [`Self::retire_shared`]): whatever sent this clone
+	/// to a new port may have pinned the old flow for every clone.
+	///
+	/// Returns whether this clone moved to a new socket.
+	pub fn fresh_port(&mut self) -> Result<bool> {
 		if self.bind.port() != 0 {
-			return Ok(());
+			return Ok(false);
 		}
 		let mut endpoints = self.endpoints.lock().unwrap();
 		if endpoints.closed {
-			return Ok(());
+			return Ok(false);
 		}
 		// Bind before dropping the old endpoint so the kernel cannot reuse its port.
 		let (quic, dual_stack) = self.bind.endpoint()?;
+		endpoints.retired = true;
 		endpoints.all.retain(|endpoint| endpoint.upgrade().is_some());
 		endpoints.all.push(quic.downgrade());
 		tracing::info!(old = %self.quic.local_addr(), new = %quic.local_addr(), "redialing from a fresh UDP port");
 		self.quic = quic;
 		self.dual_stack = dual_stack;
-		Ok(())
+		Ok(true)
+	}
+
+	/// Make every later connection of every clone start from a fresh port, once a connection
+	/// failed to dial or moved off the socket the clones share.
+	///
+	/// A balancer that pins flows by five-tuple keeps sending that socket's packets to the
+	/// peer it picked, so an app that connects again after a give-up would otherwise dial the
+	/// same dead peer. Sessions already running keep their sockets.
+	pub fn retire_shared(&self) {
+		self.endpoints.lock().unwrap().retired = true;
+	}
+
+	/// Whether a new connection's first dial takes a fresh port; see [`Self::retire_shared`].
+	///
+	/// Never for a fixed bind port, which never moves.
+	pub fn shared_retired(&self) -> bool {
+		self.bind.port() == 0 && self.endpoints.lock().unwrap().retired
 	}
 
 	/// Close every connection, including endpoints replaced by reconnect loops.

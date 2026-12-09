@@ -491,10 +491,12 @@ failover_delay = "1s"
 pub struct Config {
 	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
 	///
-	/// With port 0, two consecutive failed dial rounds give the reconnecting connection
-	/// a fresh port. Established sessions keep their sockets; a nonzero port never changes.
-	/// The [retry window](Backoff::timeout) must allow that third round: with the default
-	/// window, a black-holed dial ends the connection after its first round instead.
+	/// With port 0, a reconnecting connection redials from a fresh port after a GOAWAY and
+	/// after a failed dial round, so a load balancer that pins flows by five-tuple can steer
+	/// the redial off a draining or dead peer. The first fresh port after a session skips the
+	/// backoff; later ones wait it out. Once a connection failed a dial or moved, the client's
+	/// later connections start from fresh ports too. Established sessions keep their sockets;
+	/// a nonzero port never changes.
 	///
 	/// Kept optional because the compatibility fold must distinguish an explicit
 	/// wildcard bind from an unset bind.
