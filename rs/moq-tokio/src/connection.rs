@@ -1416,9 +1416,21 @@ impl Connection {
 		// only once it does, so a refused session never shows as connected.
 		let mut pending: Option<crate::Transport> = None;
 		let mut timer: Option<kio::clock::Sleep> = None;
-		// Consecutive walks that failed since the last session, and whether a dial failed
-		// since then, which tells a failed walk from a session that ended too soon.
-		let (mut failed_walks, mut dial_failed) = (0, false);
+		// Whether a dial failed since the last walk ended or session connected, which tells a
+		// failed walk from a session that ended too soon, and whether a fresh port already cut
+		// a backoff since the last session connected.
+		let (mut dial_failed, mut rushed) = (false, false);
+
+		// A balancer that pins flows by five-tuple sends every packet of the socket the
+		// client's clones share to the peer it first picked. Once a connection of this client
+		// failed a dial or moved off that socket, that peer may be dead or draining, so a new
+		// connection (such as an app's after a give-up) starts from its own.
+		if client.shared_port_retired()
+			&& policy.targets().iter().any(|addr| quic_scheme(addr.url()))
+			&& let Err(err) = client.fresh_port()
+		{
+			tracing::warn!(%err, "no fresh UDP port; dialing from the shared one");
+		}
 
 		loop {
 			let action = kio::wait(|waiter| {
@@ -1430,7 +1442,7 @@ impl Connection {
 						match res {
 							Ok(crate::client::Dialed { session, transport }) => {
 								tracing::info!(peer = %Endpoint(&url), %transport, "connected");
-								(failed_walks, dial_failed) = (0, false);
+								(dial_failed, rushed) = (false, false);
 								pending = Some(transport);
 								policy.connected(kio::clock::now(), session);
 								if client.on_fallback(&url, transport) {
@@ -1440,6 +1452,9 @@ impl Connection {
 							}
 							Err(err) => {
 								dial_failed = true;
+								if quic_scheme(&url) {
+									client.retire_shared_port();
+								}
 								let verdict = verdict(&client, &url, &err);
 								policy.failed(kio::clock::now(), err, verdict);
 							}
@@ -1500,8 +1515,11 @@ impl Connection {
 					}
 				}
 				Action::Abandon => {
-					if dial.is_some() {
+					if let Some((url, _)) = &dial {
 						dial_failed = true;
+						if quic_scheme(url) {
+							client.retire_shared_port();
+						}
 					}
 					dial = None;
 					probe = None;
@@ -1519,6 +1537,19 @@ impl Connection {
 					if let Some((session, deadline)) = policy.predecessor() {
 						shared.migrating(session, deadline);
 					}
+					// A GOAWAY, or a replacement that closed while the predecessor drains: the
+					// next dial replaces a session on this socket. A balancer that pins flows by
+					// five-tuple would send it from the same socket straight back to the peer it
+					// picked for that session, which drains it at once or is gone, so it takes a
+					// new flow the balancer can steer elsewhere. The predecessor keeps the socket
+					// it runs on. A probe that got through is already the dial in flight, on the
+					// client it was asked with.
+					if dial.is_none()
+						&& policy.targets().iter().any(|addr| quic_scheme(addr.url()))
+						&& let Err(err) = client.fresh_port()
+					{
+						tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
+					}
 				}
 				Action::Retired => shared.retired(),
 				Action::Offline(failure) => {
@@ -1530,20 +1561,21 @@ impl Connection {
 					// Nothing serves: a session the fallback carried timed out unanswered.
 					left_fallback(&mut probe, &mut fallback);
 					shared.retrying(&err);
-					// A failed walk of a QUIC peer: retry one transient failure on the same
-					// socket, then try another flow before the next walk. Only a retry window
-					// that allows a third walk gets there: a black-holed handshake outlasts the
-					// default window after the first walk.
+					// A failed walk of a QUIC peer: the next walk takes another flow, which a
+					// balancer that pins flows by five-tuple can steer off a dead peer. The
+					// first fresh port since the last session dials at once, since the walk it
+					// follows took a path it no longer takes. Later ones wait out the backoff,
+					// which keeps growing, so a peer that stays unreachable is never redialed
+					// in a spin.
 					if std::mem::take(&mut dial_failed) && policy.targets().iter().any(|addr| quic_scheme(addr.url())) {
-						failed_walks += 1;
-						if failed_walks >= 2 {
-							match client.fresh_port() {
-								Ok(()) => failed_walks = 0,
-								// The old flow may have recovered, so dial it anyway. The count
-								// stays at the threshold, so the next failed walk retries the
-								// allocation.
-								Err(err) => tracing::warn!(%err, "no fresh UDP port; redialing from the old one"),
+						match client.fresh_port() {
+							Ok(true) if !std::mem::replace(&mut rushed, true) => {
+								policy.redial_now(kio::clock::now());
 							}
+							Ok(_) => {}
+							// The old flow may have recovered, so dial it anyway. The next failed
+							// walk retries the allocation.
+							Err(err) => tracing::warn!(%err, "no fresh UDP port; redialing from the old one"),
 						}
 					}
 				}

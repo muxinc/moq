@@ -385,11 +385,28 @@ impl Client {
 		self.quic.as_ref().ok_or_else(missing_quic_suite)
 	}
 
-	pub(crate) fn fresh_port(&mut self) -> crate::Result<()> {
-		if let Some(quic) = &mut self.quic {
-			quic.fresh_port()?;
+	/// Dial QUIC from a fresh ephemeral UDP port from now on, in this clone only, and retire
+	/// the shared socket for every clone's later connections. A fixed bind port never moves,
+	/// and sessions already dialed keep their sockets. Returns whether this clone moved.
+	pub(crate) fn fresh_port(&mut self) -> crate::Result<bool> {
+		match &mut self.quic {
+			Some(quic) => Ok(quic.fresh_port()?),
+			None => Ok(false),
 		}
-		Ok(())
+	}
+
+	/// Make every later connection of every clone start from a fresh UDP port, after a QUIC
+	/// dial from the socket the clones share failed.
+	pub(crate) fn retire_shared_port(&self) {
+		if let Some(quic) = &self.quic {
+			quic.retire_shared();
+		}
+	}
+
+	/// Whether a new connection's first QUIC dial takes a fresh UDP port, because an earlier
+	/// connection of some clone failed a dial or moved to a fresh port.
+	pub(crate) fn shared_port_retired(&self) -> bool {
+		self.quic.as_ref().is_some_and(crate::quic::Client::shared_retired)
 	}
 
 	/// Close every QUIC connection this client dialed, once each peer has been sent the

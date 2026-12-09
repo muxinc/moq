@@ -661,6 +661,52 @@ fn a_late_poll_past_the_window_gives_up() {
 	);
 }
 
+/// `redial_now` cuts only the wait under way: the walk starts at once, the next failure
+/// still waits the grown delay, and the retry window still ends the policy.
+#[test]
+fn redial_now_cuts_only_the_wait_under_way() {
+	let started = Instant::now();
+	let config = config(INITIAL, Some(Duration::from_secs(60)));
+	let mut machine =
+		established(Reconnect::<Url, TestError>::new(config, vec![url("tcp://peer:1/")], started).unwrap());
+	let waiter = kio::Waiter::noop();
+
+	// Nothing to cut before a walk failed.
+	machine.redial_now(started);
+	assert!(matches!(machine.poll(started, &waiter), Action::Dial(_)));
+	machine.redial_now(started);
+	machine.failed(started, TestError::Dial, Verdict::Retry);
+	assert!(matches!(machine.poll(started, &waiter), Action::Retrying(_)));
+	assert!(matches!(machine.poll(started, &waiter), Action::Wait(Some(until)) if until > started));
+
+	machine.redial_now(started);
+	assert!(
+		matches!(machine.poll(started, &waiter), Action::Dial(_)),
+		"the cut wait still held the walk"
+	);
+
+	// The delay grew past the cut wait, so the next failure waits at least half of twice it.
+	machine.failed(started, TestError::Dial, Verdict::Retry);
+	assert!(matches!(machine.poll(started, &waiter), Action::Retrying(_)));
+	let Action::Wait(Some(until)) = machine.poll(started, &waiter) else {
+		panic!("no wait after the second failure");
+	};
+	assert!(until >= started.saturating_add(INITIAL), "the delay did not grow");
+	assert!(matches!(machine.poll(started, &waiter), Action::Wait(_)));
+
+	// Past the window, a cut wait gives up rather than dialing.
+	let late = started.saturating_add(Duration::from_secs(61));
+	assert!(matches!(machine.poll(until, &waiter), Action::Dial(_)));
+	machine.failed(until, TestError::Dial, Verdict::Retry);
+	assert!(matches!(machine.poll(until, &waiter), Action::Retrying(_)));
+	machine.redial_now(late);
+	let action = machine.poll(late, &waiter);
+	assert!(
+		matches!(action, Action::Done(Err(TestError::Policy(Failure::Exhausted { .. })))),
+		"{action:?}"
+	);
+}
+
 /// The first address that answers wins, however many dead ones precede it.
 #[kio::test]
 async fn the_walk_lands_on_the_first_address_that_answers() {
