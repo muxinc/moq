@@ -212,14 +212,25 @@ async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 	drop((healthy, reconnect));
 }
 
-/// Wait out the backoff after `source`'s dropped session, then fail its first walk, and return
-/// the next source with how long after the failure it dialed.
+/// The next new source, with how long it took on the paused clock.
+///
+/// The clock stays paused, so only a timer it skips to adds to that: loopback datagrams are
+/// ready before the runtime would idle, while a backoff is a timer.
+async fn next_source(proxy: &mut Proxy) -> (SocketAddr, Duration) {
+	let start = kio::clock::now();
+	let next = kio::clock::timeout(Duration::from_secs(60), proxy.sources.recv())
+		.await
+		.expect("no dial from another port")
+		.unwrap();
+	(next, kio::clock::now().saturating_duration_since(start))
+}
+
+/// Wait out the backoff after a dropped session, then fail the first walk, and return the
+/// next source with how long after the failure it dialed.
 async fn fail_walk_and_move(proxy: &mut Proxy, connection: &Connection) -> (SocketAddr, Duration) {
 	tokio::time::advance(INITIAL).await;
 	fail(connection).await;
-	let failed = kio::clock::now();
-	let next = socket_step(proxy.sources.recv()).await.unwrap();
-	(next, kio::clock::now().saturating_duration_since(failed))
+	next_source(proxy).await
 }
 
 /// The walk after a dropped session dials from the old port, which a five-tuple balancer may
@@ -267,16 +278,10 @@ async fn a_failed_walk_from_a_fresh_port_backs_off_before_the_next() {
 	assert_ne!(second.port(), first.port());
 	assert!(after < MAX / 2, "the first fresh port's dial waited {after:?}");
 
+	// The backoff after a failed walk waits at least half of `MAX`.
 	fail(&connection).await;
-	let failed = kio::clock::now();
-	socket_step(tokio::time::sleep(Duration::from_millis(500))).await;
-	assert!(
-		proxy.sources.try_recv().is_err(),
-		"a second fresh port dialed without backing off"
-	);
-	tokio::time::advance(MAX).await;
-	let third = socket_step(proxy.sources.recv()).await.unwrap();
-	assert!(kio::clock::now().saturating_duration_since(failed) >= MAX / 2);
+	let (third, after) = next_source(&mut proxy).await;
+	assert!(after >= MAX / 2, "a second fresh port dialed after only {after:?}");
 	assert_ne!(third.port(), first.port());
 	assert_ne!(third.port(), second.port());
 	drop(connection);

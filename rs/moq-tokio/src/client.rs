@@ -413,7 +413,7 @@ impl Client {
 	/// close.
 	///
 	/// Clones share ownership of their endpoints, so this closes theirs too, including
-	/// fresh sockets opened after failed dials. Dropping the connections
+	/// fresh sockets opened to redial. Dropping the connections
 	/// only queues the close, which nothing sends once the runtime stops: a process
 	/// that exits without this leaves each peer waiting out its idle timeout.
 	///

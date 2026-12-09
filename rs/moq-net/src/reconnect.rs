@@ -959,9 +959,10 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// retry window is still checked before the walk starts. A caller that calls this after
 	/// every failure redials without pause, so it calls it once per run of failures.
 	///
-	/// Ignored unless the policy is waiting to redial.
+	/// Ignored unless the policy waits out a retry's backoff, as after
+	/// [`Action::Retrying`]. The wait for a peer restarting in place is left alone.
 	pub fn redial_now(&mut self, now: Instant) {
-		if let Phase::Backoff { until, .. } = &mut self.phase {
+		if let Phase::Backoff { until, restart: false } = &mut self.phase {
 			*until = (*until).min(now);
 		}
 	}
