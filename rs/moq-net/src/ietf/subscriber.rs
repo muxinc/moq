@@ -254,6 +254,10 @@ struct State {
 	// a session ending ends them too.
 	lingering: HashMap<u64, track::Producer>,
 	next_lingering: u64,
+
+	// The publisher refused a REQUEST_UPDATE carrying a LOCATION_FILTER, so no subscription on
+	// this session sends one to move only an open start again (see `SubscribeOnce::poll_end`).
+	refuses_location_filter: bool,
 }
 
 impl State {
@@ -3881,6 +3885,8 @@ struct Established {
 	joined: Option<u64>,
 	/// REQUEST_UPDATEs sent and not yet answered.
 	unanswered: u64,
+	/// The REQUEST_UPDATE in flight carries a LOCATION_FILTER.
+	filter_in_flight: bool,
 	demand: track::Demand,
 	/// Nobody subscribing at all (only fetches asked) needs no subscription.
 	subscribed: bool,
@@ -4661,6 +4667,7 @@ impl SubscribeOnce {
 			wanted_bounds: sent_bounds,
 			joined,
 			unanswered: 0,
+			filter_in_flight: false,
 			demand: track.demand(),
 			subscribed: track
 				.subscription()
@@ -4831,6 +4838,28 @@ impl SubscribeOnce {
 			new_group,
 		};
 		let mut state = this.state.lock();
+		// A publisher may refuse an update it does not implement (draft-22 section 1.6), which
+		// ends the subscription with UPDATE_FAILED (section 9.5.1): relay-sdks' publishers refuse
+		// every LOCATION_FILTER update. Once this one has, moving only the start of an open-ended
+		// subscription between groups the copy has reached carries none: what is published next
+		// passes either filter, so the move asks for history with its fill alone, or goes nowhere
+		// and counts as sent. A start past the largest group decides what is delivered at all, so
+		// it still goes up as a filter.
+		let largest = largest_group(&live.track, live.largest);
+		let reached = |start: Option<u64>| start.is_none_or(|start| largest.is_some_and(|largest| start <= largest));
+		if state.refuses_location_filter
+			&& update.filter.is_some()
+			&& bounds.1.is_none()
+			&& sent_bounds.1.is_none()
+			&& reached(bounds.0)
+			&& reached(sent_bounds.0)
+		{
+			update.filter = None;
+			if update.fill.is_none() {
+				live.sent_bounds = bounds;
+				let _ = live.track.start_at(bounds.0);
+			}
+		}
 		let Some(held) = state.subscribes.get_mut(&request_id) else {
 			return Poll::Ready(ServeEnd::Idle);
 		};
@@ -4856,7 +4885,7 @@ impl SubscribeOnce {
 		} else {
 			None
 		};
-		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() {
+		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() && update.fill.is_none() {
 			return Poll::Pending;
 		}
 		let update_id = this.control.next_request_id();
@@ -4899,7 +4928,14 @@ impl SubscribeOnce {
 				Served::Ended(Ending::Cancelled { err, revoked: false })
 			}
 			ServeEnd::Update(update_id, update, bounds) => {
-				let changed_range = update.filter.is_some();
+				tracing::debug!(
+					broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name,
+					filter = ?update.filter, fill = ?update.fill, priority = ?update.priority, new_group = ?update.new_group,
+					?bounds, sent = ?live.sent_bounds, joined = ?live.joined,
+					"updating the subscription"
+				);
+				let changed_range = update.filter.is_some() || update.fill.is_some();
+				live.filter_in_flight = update.filter.is_some();
 				let (asked, new_group) = (update.priority, update.new_group);
 				if let Err(err) = req.stream.writer.buffer_message(
 					ietf::SubscribeUpdate::ID,
@@ -4960,6 +4996,20 @@ impl SubscribeOnce {
 			}
 			ServeEnd::Idle => {
 				tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "subscribe cancelled (idle)");
+				Served::Ended(Ending::Idle)
+			}
+			// The publisher refused our LOCATION_FILTER and ended the subscription over it
+			// (UPDATE_FAILED). The track did not fail: the copy lingers and subscribes again for
+			// the readers still on it, and this session sends no such filter again. Once only:
+			// a refusal after that is the publisher's own verdict.
+			ServeEnd::Done(Err(Error::Remote(code)))
+				if u64::from(code) == ietf::PublishDoneStatus::UpdateFailed.code()
+					&& live.done.refused
+					&& live.filter_in_flight
+					&& !this.is_entry(&self.key, req.id)
+					&& !std::mem::replace(&mut this.state.lock().refuses_location_filter, true) =>
+			{
+				tracing::info!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "publisher refused a LOCATION_FILTER update: subscribing again without one");
 				Served::Ended(Ending::Idle)
 			}
 			ServeEnd::Done(res) => {
@@ -20568,6 +20618,93 @@ mod new_group_tests {
 			.update(track::Subscription::default().with_start(Some(0)))
 			.unwrap();
 		quiet(&mut stream).await;
+		relay.serving.abort();
+	}
+
+	/// A publisher that refuses a LOCATION_FILTER update ends the subscription with
+	/// UPDATE_FAILED, as relay-sdks' publishers do for any. The copy does not fail its readers
+	/// over it: it subscribes again at once, and no update on the session moves only an open start
+	/// with a filter again. Before, every SUBSCRIBE earned the same refused update, so the track
+	/// failed each time a reader asked for it, with `remote error: code=8`.
+	#[kio::test]
+	async fn a_refused_location_filter_is_not_sent_again() {
+		let (mut relay, mut first) = relay().await;
+		let (mut stream, _) = relay.accept().await;
+		accept(&mut stream, false, 5).await;
+		relay.land(5, true);
+
+		// A start below the live join, as a moq-lite-07 join on a resumed copy asks.
+		first
+			.update(track::Subscription::default().with_start(Some(0)))
+			.unwrap();
+		let (id, body) = read(&mut stream).await;
+		assert_eq!(id, ietf::SubscribeUpdate::ID);
+		let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
+		assert_eq!(msg.filter, Some(ietf::Filter::Unfiltered));
+
+		// Refused: REQUEST_ERROR, then PUBLISH_DONE UPDATE_FAILED and FIN (draft-22 section 9.5.1).
+		stream.writer.varint(ietf::RequestError::ID).await.unwrap();
+		stream
+			.writer
+			.encode(&ietf::RequestError {
+				error_code: 3,
+				reason_phrase: "unsupported subscription update".into(),
+				retry_interval: 0,
+			})
+			.await
+			.unwrap();
+		stream.writer.varint(ietf::PublishDone::ID).await.unwrap();
+		stream
+			.writer
+			.encode(&ietf::PublishDone {
+				status_code: ietf::PublishDoneStatus::UpdateFailed.code(),
+				stream_count: 0,
+				reason_phrase: "unsupported subscription update".into(),
+			})
+			.await
+			.unwrap();
+		stream.writer.finish().unwrap();
+		settle().await;
+
+		// The copy is not aborted: it subscribes again for its reader.
+		let (mut stream, _) = kio::clock::timeout(Duration::from_secs(1), relay.accept())
+			.await
+			.expect("the copy failed instead of subscribing again");
+		accept(&mut stream, false, 6).await;
+		relay.land(6, true);
+		quiet(&mut stream).await;
+
+		// No filter moves the start between groups the copy has reached: a later start asks
+		// nothing, an earlier one asks only a fill.
+		first
+			.update(track::Subscription::default().with_start(Some(3)))
+			.unwrap();
+		quiet(&mut stream).await;
+		first
+			.update(track::Subscription::default().with_start(Some(1)))
+			.unwrap();
+		let (id, body) = read(&mut stream).await;
+		assert_eq!(id, ietf::SubscribeUpdate::ID);
+		let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
+		assert_eq!(msg.filter, None);
+		assert_eq!(
+			msg.fill.unwrap().filter,
+			Some(ietf::Filter::Absolute {
+				start: ietf::Location { group: 1, object: 0 },
+				end: None,
+			})
+		);
+		answer(&mut stream).await;
+		quiet(&mut stream).await;
+
+		// A start past the largest group decides what is delivered at all: it still goes up.
+		first
+			.update(track::Subscription::default().with_start(Some(9)))
+			.unwrap();
+		let (id, body) = read(&mut stream).await;
+		assert_eq!(id, ietf::SubscribeUpdate::ID);
+		let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
+		assert!(msg.filter.is_some());
 		relay.serving.abort();
 	}
 
