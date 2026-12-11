@@ -115,7 +115,10 @@ async fn a_live_join_on_an_empty_copy_skips_the_upstream_history(viewer_version:
 			let first = group.read_frame().await.unwrap().expect("a frame");
 			received.push(String::from_utf8(first.payload.to_vec()).unwrap());
 		}
-		assert!(received.contains(&live), "{case}: the viewer never read the live group (read {received:?})");
+		assert!(
+			received.contains(&live),
+			"{case}: the viewer never read the live group (read {received:?})"
+		);
 		received
 	})
 	.await
@@ -123,10 +126,16 @@ async fn a_live_join_on_an_empty_copy_skips_the_upstream_history(viewer_version:
 	// The newest held group is the live join's own; every one before it is history.
 	let history: Vec<_> = (0..HELD - 1).map(|n| format!("g{n}")).collect();
 	let replayed: Vec<_> = received.iter().filter(|group| history.contains(group)).collect();
-	assert!(replayed.is_empty(), "{case}: the live join replayed {replayed:?} (read {received:?})");
+	assert!(
+		replayed.is_empty(),
+		"{case}: the live join replayed {replayed:?} (read {received:?})"
+	);
 	// One frame a group: the live group, and the join's own group at most.
 	let frames = sent_frames(&registry);
-	assert!(frames <= 2, "{case}: C sent the viewer {frames} frames (the viewer read {received:?})");
+	assert!(
+		frames <= 2,
+		"{case}: C sent the viewer {frames} frames (the viewer read {received:?})"
+	);
 }
 
 /// The frames `registry`'s session sent as publisher.
