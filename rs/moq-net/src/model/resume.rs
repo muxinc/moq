@@ -1669,6 +1669,14 @@ impl Subscriber {
 		}
 	}
 
+	pub(super) fn joins_placed_upstream(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.joins_placed_upstream(waiter),
+			_ => false,
+		}
+	}
+
 	/// Whether the copy serving the reader is the track's own publisher's; see
 	/// [`track::Subscriber::reads_source`].
 	pub(super) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {

@@ -54,6 +54,7 @@ mod implementation;
 mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
+mod live_join_empty_copy;
 mod local_view;
 mod mesh_sweep;
 mod mesh_withdraw;

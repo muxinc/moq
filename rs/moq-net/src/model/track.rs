@@ -15899,6 +15899,18 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the copy this subscriber reads places a live join only where its upstream
+	/// answers a range asking that join (a lite-07 copy), so a join asked here starts at the
+	/// upstream's live edge, whatever the copy holds. `false` while a front's reader has no copy
+	/// serving.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn joins_placed_upstream(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().answers_joins,
+			Inner::Resume(resume, _) => resume.joins_placed_upstream(waiter),
+		}
+	}
+
 	/// Where a live join placed at `placed` starts under `budget`. A publisher passes
 	/// [`Duration::MAX`] so only the serving copy's own bound limits the history it
 	/// reports. See [`TrackState::join_start`].
