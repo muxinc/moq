@@ -2105,7 +2105,9 @@ impl SubscribeTrack {
 		if let Some(next) = range.fill_tail(fill, edge) {
 			range.start = Some(next);
 		}
-		range.request(&mut subscription, msg.filter, edge);
+		// Asked only when no group is held, the one case `request` reads it in.
+		let upstream = edge.latest.is_none() && subscribed.joins_placed_upstream(waiter);
+		range.request(&mut subscription, msg.filter, edge, upstream);
 		let _ = subscribed.update(subscription);
 		// Serve the track while reading updates; only abrupt closure cancels on draft-22. A
 		// fill or joining FETCH ranks in the same subscription as the group it carries.
@@ -6913,7 +6915,8 @@ impl TrackServe {
 		let mut subscription = self.track.subscription();
 		// Only a new filter moves the request: the edge an old one resolved against has moved.
 		if update.filter.is_some() {
-			range.request(&mut subscription, self.filter, edge);
+			let upstream = edge.latest.is_none() && self.track.joins_placed_upstream(&kio::Waiter::noop());
+			range.request(&mut subscription, self.filter, edge, upstream);
 		}
 		self.track.update(subscription)?;
 		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge.largest));
@@ -22646,12 +22649,19 @@ impl ServeRange {
 	/// serve's floor trims to the range: a time start there would also have the route replay
 	/// what it retains. On a track with no group yet it asks from the oldest group, since
 	/// nothing is retained, and a live join would start at whichever group lands first.
-	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge) {
+	///
+	/// Not on a copy that places a live join where its upstream answers it (`upstream`, a
+	/// lite-07 copy; see [`track::Subscriber::joins_placed_upstream`]): holding no group says
+	/// nothing of what its upstream retains, and a start from group 0 has the upstream send
+	/// every group it holds after the live one. The join starts where the upstream answers it,
+	/// as a moq-lite subscriber's would there.
+	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge, upstream: bool) {
 		let live = !matches!(filter, Filter::Absolute { .. })
 			&& self.end.is_none()
-			&& edge
-				.latest
-				.is_some_and(|latest| self.start.is_none_or(|start| start.group >= latest));
+			&& match edge.latest {
+				Some(latest) => self.start.is_none_or(|start| start.group >= latest),
+				None => upstream && self.start.is_none(),
+			};
 		match live {
 			true => live_join(subscription),
 			// From time zero rather than with no start: replacing a live join's range with an
