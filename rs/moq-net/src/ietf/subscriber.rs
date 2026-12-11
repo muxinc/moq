@@ -3727,6 +3727,11 @@ struct OnceRequest {
 	token_grant: Option<crate::auth::RequestGrant>,
 }
 
+/// How long an Established subscription nobody subscribes to stays upstream while its
+/// copy is still wanted: the front keeps an unread spliced copy as long
+/// (`front::UNWANTED_GRACE`), and parks it after, which ends the subscription anyway.
+const UNSUBSCRIBED_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the request went out with.
 struct Sent {
 	/// Whether the peer's SETUP negotiated compressed properties.
@@ -3884,6 +3889,10 @@ struct Established {
 	demand: track::Demand,
 	/// Nobody subscribing at all (only fetches asked) needs no subscription.
 	subscribed: bool,
+	/// Armed when the last subscriber left while the track is still wanted: the upstream
+	/// subscription stays for the front's grace (`front::UNWANTED_GRACE`), so a subscriber
+	/// returning over another path reads on rather than re-joining mid-group.
+	unsubscribed: crate::clock::Deadline,
 	done: ReadPublishDone,
 }
 
@@ -4665,6 +4674,7 @@ impl SubscribeOnce {
 			subscribed: track
 				.subscription()
 				.is_some_and(|subscription| !subscription.ranges.is_empty()),
+			unsubscribed: crate::clock::Deadline::new(&this.runtime),
 			done: ReadPublishDone::default(),
 			track,
 			dynamic,
@@ -4747,8 +4757,18 @@ impl SubscribeOnce {
 				break;
 			}
 		}
-		if !live.subscribed || !live.wanted {
+		if !live.wanted {
 			return Poll::Ready(ServeEnd::Idle);
+		}
+		if live.subscribed {
+			live.unsubscribed.set(None);
+		} else {
+			if live.unsubscribed.deadline().is_none() {
+				live.unsubscribed.set(this.runtime.now().checked_add(UNSUBSCRIBED_GRACE));
+			}
+			if live.unsubscribed.poll(waiter).is_ready() {
+				return Poll::Ready(ServeEnd::Idle);
+			}
 		}
 		let updating = &live.track;
 		let done = live.done.poll(

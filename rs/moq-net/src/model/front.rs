@@ -220,7 +220,16 @@ struct Track {
 	stranded: Option<u64>,
 	/// How the track ended, once it did. It stays only until it goes unread for the linger.
 	ended: Option<Ended>,
+	/// When the track went unread while spliced: its copy stays spliced, and its source
+	/// subscribed, for [`UNWANTED_GRACE`], so a reader that returns over another path
+	/// (a downstream relay moving a subscription: the cancel on the old path can land just
+	/// before the request on the new one) finds the live copy rather than a fresh one.
+	cooling: Option<Instant>,
 }
+
+/// How long an unread spliced track keeps its copy before it is parked. Longer than the
+/// gap between a downstream relay's cancel on one path and its request on another.
+pub(super) const UNWANTED_GRACE: Duration = Duration::from_secs(1);
 
 /// How a logical track ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,6 +393,7 @@ impl Front {
 						ended: None,
 						draining: None,
 						stranded: None,
+						cooling: None,
 					},
 				);
 			}
@@ -998,6 +1008,8 @@ impl Front {
 			return;
 		};
 		track.wanted = true;
+		// Back within the grace: the copy is still spliced, so nothing is asked again.
+		track.cooling = None;
 		if let TrackState::Parked { .. } = track.state {
 			track.state = TrackState::Idle;
 		}
@@ -1005,10 +1017,28 @@ impl Front {
 	}
 
 	fn unwanted(&mut self, name: track::Key, now: Instant, actions: &mut Vec<Action>) {
+		let local = self.serving.is_some_and(|(_, candidate)| candidate.local);
+		let Some(track) = self.tracks.get_mut(&name) else {
+			return;
+		};
+		if let TrackState::Spliced { .. } = track.state
+			&& !local
+			&& track.ended.is_none()
+		{
+			track.wanted = false;
+			track.cooling.get_or_insert(now);
+			return;
+		}
+		self.park_unwanted(name, now, actions);
+	}
+
+	/// Park an unread track at once: its copy is dropped, and it lingers.
+	fn park_unwanted(&mut self, name: track::Key, now: Instant, actions: &mut Vec<Action>) {
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
 		track.wanted = false;
+		track.cooling = None;
 		// Nothing reads it, so a copy it still drains goes with the park.
 		track.draining = None;
 		match track.state {
@@ -1050,13 +1080,27 @@ impl Front {
 		while self.parked.first().is_some_and(|(at, _)| *at <= now) {
 			let (_, name) = self.parked.pop_first().unwrap();
 			let track = self.tracks.get_mut(&name).expect("a parked track is registered");
+			if track.cooling.take().is_some() {
+				// The grace ran out with nobody back: park it now, and it lingers from here.
+				if !track.wanted {
+					self.park_unwanted(name.clone(), now, actions);
+					if let Some(at) = self.parked_at(&name) {
+						self.parked.insert((at, name));
+					}
+				}
+				continue;
+			}
 			track.state = TrackState::Idle;
 			actions.push(Action::Forget { track: name });
 		}
 	}
 
 	fn parked_at(&self, name: &track::Key) -> Option<Instant> {
-		match self.tracks.get(name)?.state {
+		let track = self.tracks.get(name)?;
+		if let Some(since) = track.cooling {
+			return Some(since.saturating_add(UNWANTED_GRACE));
+		}
+		match track.state {
 			TrackState::Parked { since } => Some(since.saturating_add(self.linger)),
 			_ => None,
 		}
