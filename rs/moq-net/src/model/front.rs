@@ -1166,8 +1166,9 @@ mod tests {
 		let scanned: BTreeSet<_> = front
 			.tracks
 			.iter()
-			.filter_map(|(name, track)| match track.state {
-				TrackState::Parked { since } => Some((since.saturating_add(front.linger), name.clone())),
+			.filter_map(|(name, track)| match (track.cooling, &track.state) {
+				(Some(since), _) => Some((since.saturating_add(UNWANTED_GRACE), name.clone())),
+				(None, TrackState::Parked { since }) => Some((since.saturating_add(front.linger), name.clone())),
 				_ => None,
 			})
 			.collect();
